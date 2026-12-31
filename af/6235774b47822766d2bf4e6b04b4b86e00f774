@@ -1,0 +1,29 @@
+.gitattributes
+  s_4de6c1cc1efabd::t_c43ab779f2b2c1 1-7
+.gitignore
+  s_4de6c1cc1efabd::t_a6a32ff504100d 1-5
+README.md
+  s_4de6c1cc1efabd::t_86993eaeb9fffb 1-266
+一键安全远程连接-数据互通版.bat
+  s_4de6c1cc1efabd::t_6c25d7f8ab105d 1-1518
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "5.30.16",
+  "base_commit_sha": "af6235774b47822766d2bf4e6b04b4b86e00f774",
+  "prompts": {},
+  "sessions": {
+    "s_4de6c1cc1efabd": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d36552c0bffdhmjsTrD6RFubRo",
+        "model": "deepseek-v4.1-flash-1214"
+      },
+      "human_author": "ZengHan <zengdehang1@huawei.com>",
+      "custom_attributes": {
+        "stats_models": {"deepseek-v4.1-flash-1214":{"additions":7}},
+        "stats_total_additions": 7
+      }
+    }
+  }
+}
