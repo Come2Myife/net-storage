@@ -31,6 +31,7 @@ $AppName        = 'WinRDPAutoConnectPlus'
 $DataDir        = Join-Path $env:LOCALAPPDATA $AppName
 $ConfigPath     = Join-Path $DataDir 'config.json'
 $RdpDir         = Join-Path $DataDir 'profiles'
+$SetupTmpDir    = Join-Path $DataDir 'tmp'
 $HostDir        = Join-Path $env:ProgramData $AppName
 $HostConfigPath = Join-Path $HostDir 'host.json'
 $SetupReqDir    = Join-Path $env:TEMP $AppName
@@ -48,8 +49,9 @@ Add-Type -AssemblyName System.Security
 # ------------------------------ 基础输出与系统信息 ------------------------------
 
 function Ensure-DataDirs {
-    if (-not (Test-Path -LiteralPath $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
-    if (-not (Test-Path -LiteralPath $RdpDir))  { New-Item -ItemType Directory -Path $RdpDir  -Force | Out-Null }
+    if (-not (Test-Path -LiteralPath $DataDir))     { New-Item -ItemType Directory -Path $DataDir     -Force | Out-Null }
+    if (-not (Test-Path -LiteralPath $RdpDir))      { New-Item -ItemType Directory -Path $RdpDir      -Force | Out-Null }
+    if (-not (Test-Path -LiteralPath $SetupTmpDir)) { New-Item -ItemType Directory -Path $SetupTmpDir -Force | Out-Null }
 }
 
 function Write-Title([string]$Text) {
@@ -148,10 +150,81 @@ function Get-TailscalePeers {
             IP       = $ip
             OS       = [string]$p.OS
             Online   = [bool]$p.Online
+            Active   = if ($p.PSObject.Properties.Name -contains 'Active') { [bool]$p.Active } else { $false }
+            CurAddr  = if ($p.PSObject.Properties.Name -contains 'CurAddr') { [string]$p.CurAddr } else { '' }
+            Relay    = if ($p.PSObject.Properties.Name -contains 'Relay') { [string]$p.Relay } else { '' }
             LastSeen = $p.LastSeen
         }
     }
     return @($list | Sort-Object @{Expression={ -not ($_.Online) }}, @{Expression={ -not ($_.OS -eq 'windows') }}, HostName)
+}
+
+function Get-TailscaleInterfaceAlias([string]$SelfIPv4 = '') {
+    try {
+        if ($SelfIPv4) {
+            $ipObj = Get-NetIPAddress -IPAddress $SelfIPv4 -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($ipObj -and $ipObj.InterfaceAlias) { return [string]$ipObj.InterfaceAlias }
+        }
+        $adapter = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -like '*Tailscale*' -or $_.InterfaceDescription -like '*Tailscale*'
+        } | Select-Object -First 1
+        if ($adapter -and $adapter.Name) { return [string]$adapter.Name }
+    } catch { }
+    return ''
+}
+
+function Test-IsPrivateLanEndpoint([string]$Endpoint) {
+    if ([string]::IsNullOrWhiteSpace($Endpoint)) { return $false }
+    $ep = $Endpoint.Trim()
+    if ($ep -match '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)') { return $true }
+    if ($ep -match '^\[?(fe80:|fd[0-9a-fA-F]{2}:|fc[0-9a-fA-F]{2}:)') { return $true }
+    return $false
+}
+
+function Get-PeerRouteLabel {
+    param([bool]$Online, [bool]$Active, [string]$CurAddr = '', [string]$Relay = '')
+    if (-not $Online) { return '离线' }
+    if (-not [string]::IsNullOrWhiteSpace($CurAddr)) {
+        if (Test-IsPrivateLanEndpoint $CurAddr) { return "局域网直连 ($CurAddr)" }
+        return "P2P直连 ($CurAddr)"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Relay)) {
+        if ($Active) { return "DERP中继绕行 ($Relay)" }
+        return "空闲/默认DERP ($Relay)"
+    }
+    return '在线(未探测路径)'
+}
+
+function Parse-TailscalePingLine([string]$Line) {
+    if ([string]::IsNullOrWhiteSpace($Line)) { return $null }
+    if ($Line -match 'via\s+DERP\(([^)]+)\)\s+in\s+([^\s,]+)') {
+        return [PSCustomObject]@{ Mode = 'DERP'; Target = $Matches[1]; Latency = $Matches[2]; Label = "DERP中继绕行 ($($Matches[1]), $($Matches[2]))" }
+    }
+    if ($Line -match 'via\s+([^\s]+)\s+in\s+([^\s,]+)') {
+        $via = $Matches[1]
+        $lat = $Matches[2]
+        if (Test-IsPrivateLanEndpoint $via) {
+            return [PSCustomObject]@{ Mode = 'LAN'; Target = $via; Latency = $lat; Label = "局域网直连 ($via, $lat)" }
+        }
+        return [PSCustomObject]@{ Mode = 'Direct'; Target = $via; Latency = $lat; Label = "公网P2P直连 ($via, $lat)" }
+    }
+    return $null
+}
+
+function Test-TailscalePeerRoute([string]$TargetIP) {
+    $tsExe = Get-TailscaleExe
+    if (-not $tsExe -or [string]::IsNullOrWhiteSpace($TargetIP)) { return $null }
+    try {
+        $out = @(& $tsExe ping --c=3 --timeout=2s $TargetIP 2>&1 | ForEach-Object { $_.ToString() })
+        $parsed = $null
+        foreach ($line in $out) {
+            $r = Parse-TailscalePingLine $line
+            if ($r) { $parsed = $r }
+        }
+        return $parsed
+    } catch {
+        return $null
+    }
 }
 
 function Find-LivePeer {
@@ -264,6 +337,12 @@ function Upsert-PeerEntry($Cfg, $Entry) {
         if ([string]::IsNullOrWhiteSpace([string]$Entry.PairedAt) -and $old.PairedAt) {
             $Entry.PairedAt = [string]$old.PairedAt
         }
+        $oldRdpUser = if ($old.PSObject.Properties.Name -contains 'RdpUsername') { [string]$old.RdpUsername } else { '' }
+        $newRdpUser = if ($Entry.PSObject.Properties.Name -contains 'RdpUsername') { [string]$Entry.RdpUsername } else { '' }
+        if ([string]::IsNullOrWhiteSpace($newRdpUser) -and -not [string]::IsNullOrWhiteSpace($oldRdpUser)) {
+            if ($Entry.PSObject.Properties.Name -contains 'RdpUsername') { $Entry.RdpUsername = $oldRdpUser }
+            else { $Entry | Add-Member -NotePropertyName RdpUsername -NotePropertyValue $oldRdpUser }
+        }
         $list[$idx] = $Entry
     } else {
         $list += $Entry
@@ -338,19 +417,26 @@ function ConvertFrom-PairingCode([string]$Code) {
     return $obj
 }
 
+function Set-NoteProp($Obj, [string]$Name, $Value) {
+    if ($Obj.PSObject.Properties.Name -contains $Name) { $Obj.$Name = $Value }
+    else { $Obj | Add-Member -NotePropertyName $Name -NotePropertyValue $Value }
+}
+
 function Import-PeerFromCode([string]$Code) {
     $data = ConvertFrom-PairingCode $Code
     $drv = ''
     if ($data.PSObject.Properties.Name -contains 'drv') { $drv = [string]$data.drv }
     $entry = [PSCustomObject]@{
-        HostName    = [string]$data.n
-        DNSName     = if ($data.PSObject.Properties.Name -contains 'd') { ([string]$data.d).TrimEnd('.') } else { '' }
-        IP          = [string]$data.i
-        Share       = [string]$data.s
-        User        = [string]$data.u
-        PasswordEnc = (Protect-Secret ([string]$data.p))
-        DriveLetter = $drv
-        PairedAt    = (Get-Date).ToString('o')
+        HostName      = [string]$data.n
+        DNSName       = if ($data.PSObject.Properties.Name -contains 'd') { ([string]$data.d).TrimEnd('.') } else { '' }
+        IP            = [string]$data.i
+        Share         = [string]$data.s
+        User          = [string]$data.u
+        PasswordEnc   = (Protect-Secret ([string]$data.p))
+        DriveLetter   = $drv
+        RdpUsername   = ''
+        PairedAt      = (Get-Date).ToString('o')
+        LastConnected = ''
     }
     $cfg = Load-Config
     Upsert-PeerEntry -Cfg $cfg -Entry $entry
@@ -394,14 +480,83 @@ function Write-HostConfigFile($Obj) {
 
 function New-SharePassword {
     $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
-    $bytes = New-Object byte[] 28
+    $charCount = $chars.Length
+    $limit = [int]([math]::Floor(256 / $charCount) * $charCount)
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $buf = New-Object byte[] 64
     $sb = New-Object System.Text.StringBuilder
-    foreach ($b in $bytes) {
-        [void]$sb.Append($chars[([int]$b % $chars.Length)])
+    try {
+        while ($sb.Length -lt 28) {
+            $rng.GetBytes($buf)
+            foreach ($b in $buf) {
+                if ([int]$b -lt $limit) {
+                    [void]$sb.Append($chars[([int]$b % $charCount)])
+                    if ($sb.Length -ge 28) { break }
+                }
+            }
+        }
+    } finally {
+        $rng.Dispose()
     }
     return $sb.ToString()
+}
+
+function Set-DenyInteractiveLogon {
+    param([Parameter(Mandatory = $true)][string]$AccountSid)
+    if ($AccountSid -notmatch '^S-1-[0-9\-]+$') { return $false }
+    $sidToken = "*$AccountSid"
+    $workDir = Join-Path $env:TEMP ("WinRDPAutoConnectPlus-sec-" + [guid]::NewGuid().ToString('N'))
+    $exportInf = Join-Path $workDir 'export.inf'
+    $applyInf  = Join-Path $workDir 'apply.inf'
+    $sdbPath   = Join-Path $workDir 'apply.sdb'
+    try {
+        New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+        & secedit.exe /export /cfg $exportInf /areas USER_RIGHTS /quiet | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exportInf)) { return $false }
+
+        $rights = @{
+            'SeDenyInteractiveLogonRight'       = @()
+            'SeDenyRemoteInteractiveLogonRight' = @()
+        }
+        $inPriv = $false
+        foreach ($line in [System.IO.File]::ReadAllLines($exportInf)) {
+            $t = $line.Trim()
+            if ($t -match '^\[(.+)\]$') {
+                $inPriv = ($Matches[1] -ieq 'Privilege Rights')
+                continue
+            }
+            if ($inPriv -and $t -match '^(SeDenyInteractiveLogonRight|SeDenyRemoteInteractiveLogonRight)\s*=\s*(.*)$') {
+                $key = $Matches[1]
+                $items = @($Matches[2] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+                $rights[$key] = $items
+            }
+        }
+        foreach ($k in @($rights.Keys)) {
+            $list = @($rights[$k])
+            if (-not ($list | Where-Object { $_ -ieq $sidToken })) {
+                $list += $sidToken
+            }
+            $rights[$k] = $list
+        }
+
+        $infLines = @(
+            '[Unicode]',
+            'Unicode=yes',
+            '[Version]',
+            'signature="$CHICAGO$"',
+            'Revision=1',
+            '[Privilege Rights]',
+            ("SeDenyInteractiveLogonRight = " + ($rights['SeDenyInteractiveLogonRight'] -join ',')),
+            ("SeDenyRemoteInteractiveLogonRight = " + ($rights['SeDenyRemoteInteractiveLogonRight'] -join ','))
+        )
+        [System.IO.File]::WriteAllLines($applyInf, $infLines, [System.Text.Encoding]::Unicode)
+        & secedit.exe /configure /db $sdbPath /cfg $applyInf /areas USER_RIGHTS /quiet | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    } finally {
+        if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Invoke-ShareSetupCore {
@@ -437,11 +592,35 @@ function Invoke-ShareSetupCore {
         Set-LocalUser -Name $ShareUser -Password $sec -PasswordNeverExpires:$true -UserMayChangePassword:$false -Description 'Tailnet SMB share (WinRDPAutoConnectPlus)'
         if (-not $localUser.Enabled) { Enable-LocalUser -Name $ShareUser }
     } else {
-        New-LocalUser -Name $ShareUser -Password $sec -FullName 'TailShare SMB' -Description 'Tailnet SMB share (WinRDPAutoConnectPlus)' -PasswordNeverExpires -UserMayNotChangePassword | Out-Null
+        $localUser = New-LocalUser -Name $ShareUser -Password $sec -FullName 'TailShare SMB' -Description 'Tailnet SMB share (WinRDPAutoConnectPlus)' -PasswordNeverExpires -UserMayNotChangePassword
+    }
+
+    # 安全加固：在 Windows 登录界面隐藏 TailShare 账号，并禁止本地/RDP 交互式登录（仅允许网络 SMB 登录）
+    try {
+        Ensure-RegistryValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList' $ShareUser 0 'DWord'
+    } catch {
+        Write-Warn "隐藏登录界面账号时出现提示：$($_.Exception.Message)"
+    }
+    $shareSid = ''
+    try {
+        if ($localUser -and $localUser.SID) { $shareSid = [string]$localUser.SID.Value }
+        else { $shareSid = (Get-LocalUser -Name $ShareUser -ErrorAction SilentlyContinue).SID.Value }
+    } catch { }
+    if ($shareSid) {
+        if (-not (Set-DenyInteractiveLogon -AccountSid $shareSid)) {
+            Write-Warn '配置禁止 TailShare 交互式/RDP 登录策略时未完全生效（不影响 SMB 共享）。'
+        }
     }
 
     $computer = [string]$env:COMPUTERNAME
     $acct = "$computer\$ShareUser"
+    # 若切换了共享目录，顺手清理旧目录根上授予给 TailShare 的 ACE，避免权限残留
+    if ($existingHost -and $existingHost.Path -and ([string]$existingHost.Path -ine $Path) -and (Test-Path -LiteralPath ([string]$existingHost.Path))) {
+        try {
+            & icacls.exe ([string]$existingHost.Path) /remove $acct 2>$null | Out-Null
+        } catch { }
+    }
+
     $icOut = @(& icacls.exe $Path /grant "${acct}:(OI)(CI)M" 2>&1 | ForEach-Object { $_.ToString() })
     if ($LASTEXITCODE -ne 0) { throw "授予共享账号 NTFS 权限失败：$($icOut -join ' ')" }
     if ($OwnerSid -match '^S-1-[0-9\-]+$') {
@@ -464,33 +643,52 @@ function Invoke-ShareSetupCore {
     }
     New-SmbShare @newShareArgs | Out-Null
 
-    # 仅允许 Tailscale 的 CGNAT 源地址访问 445，禁止公网/普通局域网直连
+    # 仅允许 Tailscale 虚拟网卡 + CGNAT 源地址访问 445，防止运营商 CGNAT/普通局域网暴露
+    $tsAlias = Get-TailscaleInterfaceAlias -SelfIPv4 $ip
     Get-NetFirewallRule -DisplayName $ShareFirewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-    New-NetFirewallRule -DisplayName $ShareFirewallRule -Group 'TailShare' -Direction Inbound -Action Allow `
-        -Protocol TCP -LocalPort 445 -RemoteAddress '100.64.0.0/10' -Profile Any `
-        -Description 'Allow SMB only from Tailscale range' | Out-Null
+    $fwArgs = @{
+        DisplayName   = $ShareFirewallRule
+        Group         = 'TailShare'
+        Direction     = 'Inbound'
+        Action        = 'Allow'
+        Protocol      = 'TCP'
+        LocalPort     = 445
+        RemoteAddress = '100.64.0.0/10'
+        Profile       = 'Any'
+        Description   = 'Allow SMB only from Tailscale NIC'
+    }
+    if ($tsAlias) { $fwArgs['InterfaceAlias'] = $tsAlias }
+    else { Write-Warn '未定位到 Tailscale 网卡别名，防火墙规则将仅按 100.64.0.0/10 限制。' }
+    New-NetFirewallRule @fwArgs | Out-Null
 
     $tsHost = if ($st.Self -and $st.Self.HostName) { [string]$st.Self.HostName } else { $computer }
     $tsDns  = if ($st.Self -and $st.Self.DNSName) { ([string]$st.Self.DNSName).TrimEnd('.') } else { '' }
 
     $hostCfg = [ordered]@{
-        Version           = 1
-        ShareName         = $ShareName
-        ShareUser         = $ShareUser
-        Password          = $password
-        Path              = $Path
-        ComputerName      = $computer
-        TailscaleHostName = $tsHost
-        TailscaleDNS      = $tsDns
-        TailscaleIP       = $ip
-        FirewallRule      = $ShareFirewallRule
-        UpdatedAt         = (Get-Date).ToString('o')
+        Version                = 1
+        ShareName              = $ShareName
+        ShareUser              = $ShareUser
+        Password               = $password
+        Path                   = $Path
+        ComputerName           = $computer
+        TailscaleHostName      = $tsHost
+        TailscaleDNS           = $tsDns
+        TailscaleIP            = $ip
+        FirewallRule           = $ShareFirewallRule
+        FirewallInterfaceAlias = $tsAlias
+        UpdatedAt              = (Get-Date).ToString('o')
     }
-    Write-HostConfigFile $hostCfg
-    # host.json 含共享密码：收紧为仅 SYSTEM/Administrators 可写、当前登录用户只读
+
+    # 先创建并收紧目录 ACL，再写入 host.json，消除短暂明文暴露窗口
     $readSid = ''
     if ($OwnerSid -match '^S-1-[0-9\-]+$') { $readSid = $OwnerSid }
     else { try { $readSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { } }
+    if (-not (Test-Path -LiteralPath $HostDir)) { New-Item -ItemType Directory -Path $HostDir -Force | Out-Null }
+    if ($readSid -match '^S-1-[0-9\-]+$') {
+        $dirAclOut = @(& icacls.exe $HostDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${readSid}:(OI)(CI)R" 2>&1 | ForEach-Object { $_.ToString() })
+        if ($LASTEXITCODE -ne 0) { Write-Warn "收紧 host 目录访问权限时出现提示：$($dirAclOut -join ' ')" }
+    }
+    Write-HostConfigFile $hostCfg
     if ($readSid -match '^S-1-[0-9\-]+$') {
         $aclOut = @(& icacls.exe $HostConfigPath /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' "*${readSid}:R" 2>&1 | ForEach-Object { $_.ToString() })
         if ($LASTEXITCODE -ne 0) { Write-Warn "收紧 host.json 访问权限时出现提示：$($aclOut -join ' ')" }
@@ -500,52 +698,79 @@ function Invoke-ShareSetupCore {
     if (-not $verify) { throw '共享创建后未找到 TailShare 共享。' }
 
     return [PSCustomObject]@{
-        Ok       = $true
-        Path     = $Path
-        IP       = $ip
-        Computer = $computer
-        Rotated  = [bool]$RotatePassword
+        Ok             = $true
+        Path           = $Path
+        IP             = $ip
+        Computer       = $computer
+        InterfaceAlias = $tsAlias
+        Rotated        = [bool]$RotatePassword
     }
+}
+
+function Start-ElevatedSelf([string]$ArgsText, [switch]$Hidden) {
+    $envScript = $ScriptPath.Replace("'", "''")
+    $envArgs   = $ArgsText.Replace("'", "''")
+    $psCmd = "`$env:SCRIPT_PATH = '$envScript'; `$env:SCRIPT_ARGS = '$envArgs'; " +
+             "`$code = [System.IO.File]::ReadAllText(`$env:SCRIPT_PATH, [System.Text.Encoding]::UTF8); " +
+             "`$marker = '#__PS_' + 'START__'; `$idx = `$code.IndexOf(`$marker); " +
+             "if (`$idx -lt 0) { exit 1 }; & ([scriptblock]::Create(`$code.Substring(`$idx)))"
+    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($psCmd))
+    $spArgs = @{
+        FilePath     = 'powershell.exe'
+        ArgumentList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
+        Verb         = 'RunAs'
+        PassThru     = $true
+        Wait         = $true
+    }
+    if ($Hidden) { $spArgs['WindowStyle'] = 'Hidden' }
+    return (Start-Process @spArgs)
 }
 
 function Request-ShareSetup {
     param([Parameter(Mandatory = $true)][string]$Path, [switch]$RotatePassword)
     Ensure-DataDirs
-    if (-not (Test-Path -LiteralPath $SetupReqDir)) { New-Item -ItemType Directory -Path $SetupReqDir -Force | Out-Null }
     $ownerSid = ''
     try { $ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { }
+    $runId = [guid]::NewGuid().ToString('N')
+    $reqPath = Join-Path $SetupTmpDir "setup-req-$runId.json"
+    $resPath = Join-Path $SetupTmpDir "setup-res-$runId.json"
     $req = [ordered]@{
         Path           = $Path
         OwnerSid       = $ownerSid
         RotatePassword = [bool]$RotatePassword
+        ResultPath     = $resPath
     }
-    [System.IO.File]::WriteAllText($SetupReqPath, ($req | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
-    if (Test-Path -LiteralPath $SetupResPath) { Remove-Item -LiteralPath $SetupResPath -Force -ErrorAction SilentlyContinue }
+    [System.IO.File]::WriteAllText($reqPath, ($req | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
 
     Write-Info '正在请求管理员权限（请在 UAC 窗口中点「是」，随后等待自动完成）...'
-    $argStr = '/c ""' + $ScriptPath + '" --setup-share"'
+    $b64Req = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($reqPath))
     try {
-        # 隐藏提权辅助窗口：进度与结果由主窗口显示，避免误点/拖动控制台触发“选择/快速编辑”而暂停
-        $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList $argStr -Verb RunAs -PassThru -Wait -WindowStyle Hidden
-    } catch {
-        Write-Err '未获得管理员权限（UAC 被取消或失败），本机共享未修改。'
-        return $null
+        try {
+            # 直接以 PowerShell -EncodedCommand 提权：不经 cmd.exe，免疫路径特殊字符与 UAC 切换管理员账号
+            $null = Start-ElevatedSelf -ArgsText "--setup-share-b64 $b64Req" -Hidden
+        } catch {
+            Write-Err '未获得管理员权限（UAC 被取消或失败），本机共享未修改。'
+            return $null
+        }
+        if (-not (Test-Path -LiteralPath $resPath)) {
+            Write-Err '管理员配置进程未返回结果，本机共享未确认配置成功。'
+            return $null
+        }
+        try {
+            $res = [System.IO.File]::ReadAllText($resPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        } catch {
+            Write-Err '无法解析管理员配置结果。'
+            return $null
+        }
+        if (-not $res.ok) {
+            Write-Err ("共享配置失败：" + [string]$res.error)
+            return $null
+        }
+        return $res
+    } finally {
+        Remove-Item -LiteralPath $reqPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $resPath -Force -ErrorAction SilentlyContinue
     }
-    if (-not (Test-Path -LiteralPath $SetupResPath)) {
-        Write-Err '管理员配置进程未返回结果，本机共享未确认配置成功。'
-        return $null
-    }
-    try {
-        $res = [System.IO.File]::ReadAllText($SetupResPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-    } catch {
-        Write-Err '无法解析管理员配置结果。'
-        return $null
-    }
-    if (-not $res.ok) {
-        Write-Err ("共享配置失败：" + [string]$res.error)
-        return $null
-    }
-    return $res
 }
 
 function Show-PairingCode {
@@ -676,14 +901,53 @@ function Get-FreeDriveLetter([string]$Preferred = '') {
 }
 
 function Get-SmbShareHint([string]$Output) {
-    if ($Output -match '1219') { return '同一台服务器已有使用其他账号的连接。请断开该服务器上的所有旧共享盘，然后重新运行本工具。' }
-    if ($Output -match '1326') { return '用户名或密码错误：对端可能重置了共享密码/配对码，请在对端重新显示配对码并在这里重新导入。' }
-    if ($Output -match '1272|取消') { return '连接被取消：请确认对端开启了共享，且对端共享账号密码正确。' }
-    if ($Output -match '53') { return '找不到网络路径：请确认对端在线、Tailscale 正常、445 端口可达。' }
-    if ($Output -match '67') { return '找不到共享名 TailShare：对端尚未配置共享目录，或共享被删除。' }
-    if ($Output -match '1231|1232|51') { return '网络不可达：请检查 Tailscale 连接、对端防火墙和网络。' }
-    if ($Output -match '5|拒绝访问') { return '拒绝访问：共享账号无权限，或对端配对码已更新，请重新导入新配对码。' }
+    $text = [string]$Output
+    if ($text -match '(?:System error|系统错误|错误|code|status)\s*:?\s*1219\b|Multiple connections to a server|不允许一个用户使用一个以上用户名') {
+        return '同一台服务器已有使用其他账号的连接。请断开该服务器上的所有旧共享盘，然后重新运行本工具。'
+    }
+    if ($text -match '(?:System error|系统错误|错误|code|status)\s*:?\s*1326\b|logon failure|unknown user name or bad password|用户名或密码不正确|登录失败') {
+        return '用户名或密码错误：对端可能重置了共享密码/配对码，请在对端重新显示配对码并在这里重新导入。'
+    }
+    if ($text -match '(?:System error|系统错误|错误|code|status)\s*:?\s*1272\b|1223\b|被取消|canceled by the user') {
+        return '连接被取消或受组策略限制：请确认对端开启了共享，且对端共享账号密码正确。'
+    }
+    if ($text -match '(?:System error|系统错误|错误|code|status)\s*:?\s*85\b|local device name is already in use|本地设备名已在使用') {
+        return '目标盘符已被占用：请先在菜单 [7] 断开冲突盘符后重试。'
+    }
+    if ($text -match '(?:System error|系统错误|错误|code|status)\s*:?\s*53\b|network path was not found|找不到网络路径') {
+        return '找不到网络路径：请确认对端在线、Tailscale 正常、445 端口可达。'
+    }
+    if ($text -match '(?:System error|系统错误|错误|code|status)\s*:?\s*67\b|network name cannot be found|找不到网络名') {
+        return '找不到共享名 TailShare：对端尚未配置共享目录，或共享被删除。'
+    }
+    if ($text -match '(?:System error|系统错误|错误|code|status)\s*:?\s*(1231|1232|51)\b|network location cannot be reached|无法访问网络位置') {
+        return '网络不可达：请检查 Tailscale 连接、对端防火墙和网络。'
+    }
+    if ($text -match '(?:System error|系统错误|错误|code|status)\s*:?\s*5\b|Access is denied|拒绝访问') {
+        return '拒绝访问：共享账号无权限，或对端配对码已更新，请重新导入新配对码。'
+    }
     return '请根据下方系统返回信息排查；如是密码/配对码问题，请在对端重新生成配对码并重新导入。'
+}
+
+function Remove-SmbMappingSafe($Mapping) {
+    if (-not $Mapping) { return $false }
+    $lp = [string]$Mapping.LocalPath
+    $rp = [string]$Mapping.RemotePath
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($lp)) {
+            Remove-SmbMapping -LocalPath $lp -Force -UpdateProfile -ErrorAction Stop
+            return $true
+        } elseif (-not [string]::IsNullOrWhiteSpace($rp)) {
+            Remove-SmbMapping -RemotePath $rp -Force -UpdateProfile -ErrorAction Stop
+            return $true
+        }
+    } catch { }
+    $target = if (-not [string]::IsNullOrWhiteSpace($lp)) { $lp } else { $rp }
+    if (-not [string]::IsNullOrWhiteSpace($target)) {
+        & net.exe use $target /delete /y 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    }
+    return $false
 }
 
 function Mount-PeerShare {
@@ -696,7 +960,9 @@ function Mount-PeerShare {
     $ip = if ($live) { [string]$live.IP } else { [string]$entry.IP }
     if ([string]::IsNullOrWhiteSpace($ip)) { throw '无法解析对端的 Tailscale IP。' }
     $stateText = if ($live) { if ($live.Online) { '在线' } else { '离线' } } else { '不在当前 Tailscale 设备列表中' }
-    Write-Info "正在连接 $($entry.HostName) ($ip)  ·  Tailscale 状态：$stateText ..."
+    $routeHint = if ($live) { Get-PeerRouteLabel -Online $live.Online -Active $live.Active -CurAddr $live.CurAddr -Relay $live.Relay } else { '' }
+    $routeSuffix = if ($routeHint) { "  ·  路径：$routeHint" } else { '' }
+    Write-Info "正在连接 $($entry.HostName) ($ip)  ·  Tailscale 状态：$stateText$routeSuffix ..."
 
     $portOk = $false
     for ($attempt = 0; $attempt -lt 2 -and -not $portOk; $attempt++) {
@@ -712,63 +978,91 @@ function Mount-PeerShare {
                "  4) Tailscale 管理后台 ACL 阻止了访问。")
     }
 
+    $unc = "\\$ip\$($entry.Share)"
+    $allMaps = @(Get-SmbMapping -ErrorAction SilentlyContinue)
+    $existingWithDrive = $allMaps | Where-Object {
+        $_.RemotePath -and ([string]$_.RemotePath) -ieq $unc -and -not [string]::IsNullOrWhiteSpace([string]$_.LocalPath)
+    } | Select-Object -First 1
+
+    # 若同一共享已正常挂载且可访问，直接复用，避免中断正在进行的文件传输
+    if ($existingWithDrive) {
+        $reuseDrive = ([string]$existingWithDrive.LocalPath).Trim()
+        if ($reuseDrive -match '^[A-Za-z]:$' -and ([string]$existingWithDrive.Status -ieq 'OK') -and (Test-Path -LiteralPath ($reuseDrive + '\'))) {
+            Set-NoteProp $entry 'IP' $ip
+            Set-NoteProp $entry 'DriveLetter' $reuseDrive
+            Set-NoteProp $entry 'LastConnected' (Get-Date).ToString('o')
+            if ($live -and $live.DNSName) { Set-NoteProp $entry 'DNSName' $live.DNSName }
+            Upsert-PeerEntry -Cfg $cfg -Entry $entry
+            Save-Config $cfg
+            if (-not $NoOpen) {
+                try { Start-Process -FilePath ($reuseDrive + '\') } catch { }
+            }
+            return [PSCustomObject]@{ Drive = $reuseDrive; Path = ($reuseDrive + '\'); Unc = $unc; IP = $ip; Reused = $true }
+        }
+    }
+
     try {
         $plain = Unprotect-Secret -Value ([string]$entry.PasswordEnc)
     } catch {
         throw '本机保存的配对凭据无法解密（可能配置来自其他 Windows 用户）。请重新输入对方的新配对码。'
     }
 
-    $unc = "\\$ip\$($entry.Share)"
-    $drive = $null
-
-    # 如果同一个 UNC 已经挂载，沿用它的盘符（随后会改名重挂，刷新凭据）
-    foreach ($m in @(Get-SmbMapping -ErrorAction SilentlyContinue)) {
-        if ($m.RemotePath -and ([string]$m.RemotePath) -ieq $unc) { $drive = [string]$m.LocalPath; break }
+    $drive = if ($existingWithDrive -and ([string]$existingWithDrive.LocalPath) -match '^[A-Za-z]:$') {
+        ([string]$existingWithDrive.LocalPath).ToUpper()
+    } else {
+        Get-FreeDriveLetter -Preferred ([string]$entry.DriveLetter)
     }
-    if (-not $drive) { $drive = Get-FreeDriveLetter -Preferred ([string]$entry.DriveLetter) }
     if ($drive -notmatch '^[A-Za-z]:$') { $drive = $drive + ':' }
 
     $ok = $false
     $output = ''
     for ($attempt = 0; $attempt -lt 2 -and -not $ok; $attempt++) {
-        $existing = @(Get-SmbMapping -ErrorAction SilentlyContinue) | Where-Object { $_.RemotePath -and ([string]$_.RemotePath) -ieq $unc } | Select-Object -First 1
-        if ($existing) {
-            & net.exe use ([string]$existing.LocalPath) /delete /y 2>$null | Out-Null
-            $drive = [string]$existing.LocalPath
-        }
-        $lines = & net.exe use $drive $unc $plain "/user:$($entry.User)" '/persistent:yes' 2>&1
-        $code = $LASTEXITCODE
-        $output = (@($lines) | ForEach-Object { $_.ToString() }) -join "`n"
-        if ($code -eq 0) { $ok = $true; break }
-        if ($attempt -eq 0 -and $output -match '1219') {
-            # 同一服务器存在其它账号连接时先清理该服务器的旧映射，再重试一次
-            foreach ($m in @(Get-SmbMapping -ErrorAction SilentlyContinue)) {
-                if ($m.RemotePath -and ([string]$m.RemotePath) -like "\\$ip\*") {
-                    & net.exe use ([string]$m.LocalPath) /delete /y 2>$null | Out-Null
-                }
+        # 清理同 UNC 的失效或无盘符映射，不把空 LocalPath 覆盖进 $drive
+        $staleMaps = @(Get-SmbMapping -ErrorAction SilentlyContinue | Where-Object { $_.RemotePath -and ([string]$_.RemotePath) -ieq $unc })
+        foreach ($sm in $staleMaps) {
+            if (-not [string]::IsNullOrWhiteSpace([string]$sm.LocalPath) -and ([string]$sm.LocalPath) -match '^[A-Za-z]:$') {
+                $drive = ([string]$sm.LocalPath).ToUpper()
             }
-            Start-Sleep -Milliseconds 400
-            continue
+            Remove-SmbMappingSafe $sm | Out-Null
         }
-        break
+
+        try {
+            # 使用原生 New-SmbMapping（CIM/WMI）：密码不经外部命令行参数传递；非持久化避免离线重启卡顿资源管理器
+            New-SmbMapping -LocalPath $drive -RemotePath $unc -UserName ([string]$entry.User) -Password $plain -Persistent $false -ErrorAction Stop | Out-Null
+            $ok = $true
+            break
+        } catch {
+            $output = $_.Exception.Message
+            if ($attempt -eq 0 -and $output -match '(?:System error|系统错误|错误|code|status)\s*:?\s*1219\b|Multiple connections to a server|不允许一个用户使用一个以上用户名') {
+                # 同一服务器存在其它账号或无盘符会话时，全部安全清理（含无盘符 IPC$/UNC）后重试一次
+                foreach ($m in @(Get-SmbMapping -ErrorAction SilentlyContinue)) {
+                    if ($m.RemotePath -and ([string]$m.RemotePath) -like "\\$ip\*") {
+                        Remove-SmbMappingSafe $m | Out-Null
+                    }
+                }
+                Start-Sleep -Milliseconds 400
+                continue
+            }
+            break
+        }
     }
     if (-not $ok) {
         $hint = Get-SmbShareHint $output
         throw ("挂载共享盘失败：$hint`n系统返回：$($output.Trim())")
     }
 
-    Start-Sleep -Milliseconds 300
-    $entry.IP = $ip
-    $entry.DriveLetter = $drive
-    $entry.LastConnected = (Get-Date).ToString('o')
-    if ($live -and $live.DNSName) { $entry.DNSName = $live.DNSName }
+    Start-Sleep -Milliseconds 250
+    Set-NoteProp $entry 'IP' $ip
+    Set-NoteProp $entry 'DriveLetter' $drive
+    Set-NoteProp $entry 'LastConnected' (Get-Date).ToString('o')
+    if ($live -and $live.DNSName) { Set-NoteProp $entry 'DNSName' $live.DNSName }
     Upsert-PeerEntry -Cfg $cfg -Entry $entry
     Save-Config $cfg
 
     if (-not $NoOpen) {
         try { Start-Process -FilePath ($drive + '\') } catch { }
     }
-    return [PSCustomObject]@{ Drive = $drive; Path = ($drive + '\'); Unc = $unc; IP = $ip }
+    return [PSCustomObject]@{ Drive = $drive; Path = ($drive + '\'); Unc = $unc; IP = $ip; Reused = $false }
 }
 
 function Disconnect-PeerShareInteractive {
@@ -778,7 +1072,8 @@ function Disconnect-PeerShareInteractive {
     if ($mappings.Count -eq 0) { Write-Info '当前没有已挂载的远端共享盘。'; return }
     for ($i = 0; $i -lt $mappings.Count; $i++) {
         $m = $mappings[$i]
-        Write-Host ("  [{0}] {1}  ->  {2}   状态: {3}" -f ($i + 1), $m.LocalPath, $m.RemotePath, $m.Status)
+        $lpLabel = if ([string]::IsNullOrWhiteSpace([string]$m.LocalPath)) { '(无盘符)' } else { [string]$m.LocalPath }
+        Write-Host ("  [{0}] {1}  ->  {2}   状态: {3}" -f ($i + 1), $lpLabel, $m.RemotePath, $m.Status)
     }
     Write-Host '  [A] 断开全部    [Q] 取消' -ForegroundColor DarkGray
     $sel = Read-Trimmed '请选择要断开的编号'
@@ -792,14 +1087,16 @@ function Disconnect-PeerShareInteractive {
     }
     foreach ($m in $targets) {
         $local = [string]$m.LocalPath
-        & net.exe use $local /delete /y 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0) {
-            Write-Ok "已断开 $local  ($($m.RemotePath))"
-            foreach ($p in @($cfg.Peers)) {
-                if ($p -and ([string]$p.DriveLetter) -ieq $local) { $p.DriveLetter = '' }
+        $label = if ([string]::IsNullOrWhiteSpace($local)) { [string]$m.RemotePath } else { $local }
+        if (Remove-SmbMappingSafe $m) {
+            Write-Ok "已断开 $label  ($($m.RemotePath))"
+            if (-not [string]::IsNullOrWhiteSpace($local)) {
+                foreach ($p in @($cfg.Peers)) {
+                    if ($p -and ([string]$p.DriveLetter) -ieq $local) { $p.DriveLetter = '' }
+                }
             }
         } else {
-            Write-Warn "断开 $local 失败，可能仍被文件占用；请关闭占用该盘的程序后重试。"
+            Write-Warn "断开 $label 失败，可能仍被文件占用；请关闭占用该盘的程序后重试。"
         }
     }
     Save-Config $cfg
@@ -873,11 +1170,20 @@ function Invoke-HostConfigurationRdp {
             foreach ($rn in $ruleNames) {
                 Get-NetFirewallRule -DisplayName $rn -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
             }
-            New-NetFirewallRule -DisplayName 'WinRDP-Secure-Tailscale-TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
-            New-NetFirewallRule -DisplayName 'WinRDP-Secure-Tailscale-UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 3389 -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+            $tsStatusForFw = Get-TailscaleStatus
+            $tsSelfIpForFw = if ($tsStatusForFw) { Get-TailscaleSelfIPv4 $tsStatusForFw } else { '' }
+            $tsAliasForFw  = Get-TailscaleInterfaceAlias -SelfIPv4 $tsSelfIpForFw
+            $tsTcpArgs = @{ DisplayName = 'WinRDP-Secure-Tailscale-TCP'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'TCP'; LocalPort = 3389; RemoteAddress = '100.64.0.0/10'; Profile = 'Any' }
+            $tsUdpArgs = @{ DisplayName = 'WinRDP-Secure-Tailscale-UDP'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'UDP'; LocalPort = 3389; RemoteAddress = '100.64.0.0/10'; Profile = 'Any' }
+            if ($tsAliasForFw) {
+                $tsTcpArgs['InterfaceAlias'] = $tsAliasForFw
+                $tsUdpArgs['InterfaceAlias'] = $tsAliasForFw
+            }
+            New-NetFirewallRule @tsTcpArgs | Out-Null
+            New-NetFirewallRule @tsUdpArgs | Out-Null
             New-NetFirewallRule -DisplayName 'WinRDP-Secure-PrivateLAN-TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -RemoteAddress 'LocalSubnet' -Profile Private,Domain | Out-Null
             New-NetFirewallRule -DisplayName 'WinRDP-Secure-PrivateLAN-UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 3389 -RemoteAddress 'LocalSubnet' -Profile Private,Domain | Out-Null
-            Write-Ok '防火墙安全收紧完成（3389 端口对公网不可见）。'
+            Write-Ok '防火墙安全收紧完成（3389 端口对公网不可见，Tailscale 规则已绑定虚拟网卡）。'
         } catch {
             Write-Warn "防火墙规则设置出现提示：$($_.Exception.Message)"
         }
@@ -929,9 +1235,8 @@ function Invoke-HostConfigurationRdp {
 
 function Invoke-ElevatedRdpSetup {
     Write-Info '正在请求管理员权限以完成 RDP 安全加固、高清画质优化与网络配置...'
-    $argStr = '/c ""' + $ScriptPath + '" --setup-rdp"'
     try {
-        $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList $argStr -Verb RunAs -PassThru -Wait
+        $proc = Start-ElevatedSelf -ArgsText '--setup-rdp'
         return ($proc.ExitCode -eq 0)
     } catch {
         Write-Err '未获得管理员权限，无法自动修改系统设置。'
@@ -989,6 +1294,69 @@ function Build-HdRdpFile([string]$TargetHost, [string]$Username) {
     return $rdpPath
 }
 
+function Save-WindowsGenericCredential {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetName,
+        [Parameter(Mandatory = $true)][string]$UserName,
+        [Parameter(Mandatory = $true)][string]$Secret
+    )
+    if (-not ('WinRDPAutoConnectPlus.WinCredNative' -as [type])) {
+        $cs = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace WinRDPAutoConnectPlus {
+    public static class WinCredNative {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct CREDENTIAL {
+            public uint Flags;
+            public uint Type;
+            public string TargetName;
+            public string Comment;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+            public uint CredentialBlobSize;
+            public IntPtr CredentialBlob;
+            public uint Persist;
+            public uint AttributeCount;
+            public IntPtr Attributes;
+            public string TargetAlias;
+            public string UserName;
+        }
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CredWrite(ref CREDENTIAL userCredential, uint flags);
+
+        public static bool WriteGeneric(string target, string user, string secret) {
+            byte[] bytes = Encoding.Unicode.GetBytes(secret);
+            IntPtr blob = Marshal.AllocCoTaskMem(bytes.Length);
+            try {
+                Marshal.Copy(bytes, 0, blob, bytes.Length);
+                CREDENTIAL cred = new CREDENTIAL();
+                cred.Type = 1;
+                cred.TargetName = target;
+                cred.UserName = user;
+                cred.CredentialBlobSize = (uint)bytes.Length;
+                cred.CredentialBlob = blob;
+                cred.Persist = 3;
+                return CredWrite(ref cred, 0);
+            } finally {
+                if (blob != IntPtr.Zero) {
+                    for (int i = 0; i < bytes.Length; i++) {
+                        Marshal.WriteByte(blob, i, 0);
+                    }
+                    Marshal.FreeCoTaskMem(blob);
+                }
+            }
+        }
+    }
+}
+'@
+        Add-Type -TypeDefinition $cs -ErrorAction Stop
+    }
+    return [WinRDPAutoConnectPlus.WinCredNative]::WriteGeneric($TargetName, $UserName, $Secret)
+}
+
 function Ensure-SavedCredential([string]$TargetHost, [string]$DefaultUser) {
     $cmdkeyList = (& cmdkey.exe /list:"TERMSRV/$TargetHost" 2>$null) -join "`n"
     if ($cmdkeyList -match 'TERMSRV/') { return $DefaultUser }
@@ -1004,11 +1372,20 @@ function Ensure-SavedCredential([string]$TargetHost, [string]$DefaultUser) {
         if ([string]::IsNullOrWhiteSpace($user)) { return '' }
         $secPass = Read-Host '请输入对方电脑的 Windows 登录密码（输入时隐藏）' -AsSecureString
         $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secPass)
-        try { $plainPass = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
-        finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-        if (-not [string]::IsNullOrEmpty($plainPass)) {
-            & cmdkey.exe /generic:"TERMSRV/$TargetHost" /user:"$user" /pass:"$plainPass" | Out-Null
-            Write-Ok '已将登录凭据加密保存至 Windows 凭据管理器。'
+        try {
+            $plainPass = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+            if (-not [string]::IsNullOrEmpty($plainPass)) {
+                # 直接调用 Windows CredWriteW API，不经 cmdkey 命令行传明文密码
+                $saved = Save-WindowsGenericCredential -TargetName "TERMSRV/$TargetHost" -UserName $user -Secret $plainPass
+                if ($saved) {
+                    Write-Ok '已将登录凭据加密保存至 Windows 凭据管理器。'
+                } else {
+                    Write-Warn '写入 Windows 凭据管理器未成功，本次连接时请手动输入密码。'
+                }
+            }
+        } finally {
+            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+            $plainPass = $null
         }
         return $user
     }
@@ -1022,6 +1399,14 @@ function Start-RdpConnect([string]$TargetHost, [string]$DisplayName, [string]$Us
         TargetHost  = $TargetHost
         DisplayName = $DisplayName
         Username    = [string]$usedUser
+    }
+    # 按设备保存 RdpUsername，避免多设备切换时串用用户名
+    $matchedPeer = Get-PeerEntry $cfg $DisplayName
+    if (-not $matchedPeer) { $matchedPeer = Get-PeerEntry $cfg $TargetHost }
+    if ($matchedPeer -and -not [string]::IsNullOrWhiteSpace([string]$usedUser)) {
+        if ($matchedPeer.PSObject.Properties.Name -contains 'RdpUsername') { $matchedPeer.RdpUsername = [string]$usedUser }
+        else { $matchedPeer | Add-Member -NotePropertyName RdpUsername -NotePropertyValue ([string]$usedUser) }
+        Upsert-PeerEntry -Cfg $cfg -Entry $matchedPeer
     }
     Save-Config $cfg
     $rdpFile = Build-HdRdpFile -TargetHost $TargetHost -Username ([string]$usedUser)
@@ -1039,7 +1424,11 @@ function Resolve-DefaultRdpTarget {
         $ip = if ($live) { [string]$live.IP } else { [string]$peer.IP }
         if (-not [string]::IsNullOrWhiteSpace($ip)) {
             $u = ''
-            if ($cfg.RdpTarget) { $u = [string]$cfg.RdpTarget.Username }
+            if ($peer.PSObject.Properties.Name -contains 'RdpUsername' -and -not [string]::IsNullOrWhiteSpace([string]$peer.RdpUsername)) {
+                $u = [string]$peer.RdpUsername
+            } elseif ($cfg.RdpTarget -and (([string]$cfg.RdpTarget.TargetHost -eq $ip) -or ([string]$cfg.RdpTarget.DisplayName -ieq [string]$peer.HostName))) {
+                $u = [string]$cfg.RdpTarget.Username
+            }
             return [PSCustomObject]@{ TargetHost = $ip; DisplayName = [string]$peer.HostName; Username = $u }
         }
     }
@@ -1127,7 +1516,7 @@ function Show-Header {
         if ($peer) {
             $live = Find-LivePeer -PeerHostName ([string]$peer.HostName) -DNSName ([string]$peer.DNSName) -IP ([string]$peer.IP)
             $ip = if ($live) { [string]$live.IP } else { [string]$peer.IP }
-            $state = if ($live) { if ($live.Online) { '在线' } else { '离线' } } else { '不在设备列表中' }
+            $state = if ($live) { Get-PeerRouteLabel -Online $live.Online -Active $live.Active -CurAddr $live.CurAddr -Relay $live.Relay } else { '不在设备列表中' }
             $drv = if ($peer.DriveLetter) { "   上次盘符: $($peer.DriveLetter)" } else { '' }
             Write-Info "默认对端: $($peer.HostName) ($ip)   状态: $state   共享: $($peer.Share)$drv"
         } else {
@@ -1236,7 +1625,9 @@ function Invoke-AutoConnect {
     $toMenu = $false
     $deadline = (Get-Date).AddSeconds(3)
     while ((Get-Date) -lt $deadline) {
-        if ([Console]::KeyAvailable) {
+        $hasKey = $false
+        try { $hasKey = [Console]::KeyAvailable } catch { break }
+        if ($hasKey) {
             $key = [Console]::ReadKey($true)
             if ($key.Key -eq 'M') { $toMenu = $true; break }
             elseif ($key.Key -eq 'R') { $alsoRdp = $true; break }
@@ -1357,11 +1748,29 @@ function Show-EnvironmentCheck {
     }
     $h = Get-HostConfig
     if ($h) {
-        $share = Get-SmbShare -Name $ShareName -ErrorAction SilentlyContinue
+        $shareExists = $false
+        $encryptText = '-'
+        if ($isAdmin) {
+            $share = Get-SmbShare -Name $ShareName -ErrorAction SilentlyContinue
+            $shareExists = [bool]$share
+            $encryptText = if ($share) { [string]$share.EncryptData } else { '-' }
+        } else {
+            # 非管理员无法访问 MSFT_SmbShare，使用 Win32_Share 准确判断共享是否存在
+            $w32Share = Get-CimInstance -ClassName Win32_Share -Filter "Name='$ShareName'" -ErrorAction SilentlyContinue
+            $shareExists = [bool]$w32Share
+            $encryptText = if ($w32Share) { '需管理员查看' } else { '-' }
+        }
         $fw = Get-NetFirewallRule -DisplayName $ShareFirewallRule -ErrorAction SilentlyContinue
+        $fwIf = ''
+        if ($fw) {
+            try {
+                $ifFilter = $fw | Get-NetFirewallInterfaceFilter -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($ifFilter -and $ifFilter.InterfaceAlias) { $fwIf = ($ifFilter.InterfaceAlias -join ',') }
+            } catch { }
+        }
         $lu = Get-LocalUser -Name $ShareUser -ErrorAction SilentlyContinue
         Write-Info "本机共享配置: $($h.Path)    共享名: $ShareName    共享账号: $($h.ComputerName)\$($h.ShareUser)"
-        Write-Info "SMB 共享存在: $([bool]$share)    EncryptData: $(if ($share) { $share.EncryptData } else { '-' })    防火墙规则存在: $([bool]$fw)    本地账号存在: $([bool]$lu)"
+        Write-Info "SMB 共享存在: $shareExists    EncryptData: $encryptText    防火墙规则存在: $([bool]$fw)$(if ($fwIf) { " (网卡:$fwIf)" })    本地账号存在: $([bool]$lu)"
     } else {
         Write-Info '本机共享配置: 未配置（菜单 [6] 配置）'
     }
@@ -1370,16 +1779,30 @@ function Show-EnvironmentCheck {
     foreach ($p in @($cfg.Peers)) {
         if ($p) {
             $onlineText = '未知'
+            $routeText = ''
             $live = Find-LivePeer -PeerHostName ([string]$p.HostName) -DNSName ([string]$p.DNSName) -IP ([string]$p.IP)
-            if ($live) { $onlineText = if ($live.Online) { '在线' } else { '离线' } }
-            Write-Host ("  - {0}  IP={1}  共享={2}  账号={3}  状态={4}  盘符={5}" -f $p.HostName, $p.IP, $p.Share, $p.User, $onlineText, $(if ($p.DriveLetter) { $p.DriveLetter } else { '未记录' }))
+            if ($live) {
+                $onlineText = if ($live.Online) { '在线' } else { '离线' }
+                if ($live.Online) {
+                    $probe = Test-TailscalePeerRoute -TargetIP ([string]$live.IP)
+                    $routeText = if ($probe) { $probe.Label } else { Get-PeerRouteLabel -Online $live.Online -Active $live.Active -CurAddr $live.CurAddr -Relay $live.Relay }
+                }
+            }
+            $routePart = if ($routeText) { "  路径=$routeText" } else { '' }
+            Write-Host ("  - {0}  IP={1}  共享={2}  账号={3}  状态={4}{5}  盘符={6}" -f $p.HostName, $p.IP, $p.Share, $p.User, $onlineText, $routePart, $(if ($p.DriveLetter) { $p.DriveLetter } else { '未记录' }))
+            if ($routeText -match 'DERP') {
+                Write-Warn "    检测到对端 $($p.HostName) 正在走 DERP 中继绕行：请检查代理软件 TUN 是否放行 100.64.0.0/10，或考虑开启 IPv6 / 国内自建 DERP。"
+            }
         }
     }
     Show-PeerStatusTable $cfg
     $maps = @(Get-SmbMapping -ErrorAction SilentlyContinue)
     if ($maps.Count -gt 0) {
         Write-Info '当前网络驱动器映射：'
-        foreach ($m in $maps) { Write-Host ("  {0}  ->  {1}   [{2}]" -f $m.LocalPath, $m.RemotePath, $m.Status) }
+        foreach ($m in $maps) {
+            $lpText = if ([string]::IsNullOrWhiteSpace([string]$m.LocalPath)) { '(无盘符)' } else { [string]$m.LocalPath }
+            Write-Host ("  {0}  ->  {1}   [{2}]" -f $lpText, $m.RemotePath, $m.Status)
+        }
     } else {
         Write-Info '当前没有已挂载的网络驱动器。'
     }
@@ -1434,6 +1857,20 @@ function Invoke-SelfTest {
 
     Add-TestResult '端口探测失败返回 false' (-not (Test-TcpPort -Target '192.0.2.1' -Port 445 -TimeoutMs 300))
 
+    $pw = New-SharePassword
+    Add-TestResult '共享密码长度28且仅含合法字符' ($pw.Length -eq 28 -and $pw -match '^[A-Za-z0-9]{28}$')
+
+    Add-TestResult 'SMB错误提示不因IP含5/53误判' ((Get-SmbShareHint 'Connect \\100.64.5.53\TailShare failed unexpectedly') -notmatch '拒绝访问|找不到网络路径')
+    Add-TestResult 'SMB错误提示正确识别错误5' ((Get-SmbShareHint '发生系统错误 5。 拒绝访问。') -match '拒绝访问')
+    Add-TestResult 'SMB错误提示正确识别1219' ((Get-SmbShareHint '不允许一个用户使用一个以上用户名与服务器或共享资源的多重连接') -match '同一台服务器')
+
+    $pLan  = Parse-TailscalePingLine 'pong from PC-B (100.64.0.2) via 192.168.1.20:41641 in 1ms'
+    $pWan  = Parse-TailscalePingLine 'pong from PC-B (100.64.0.2) via 203.0.113.8:41641 in 24ms'
+    $pDerp = Parse-TailscalePingLine 'pong from PC-B (100.64.0.2) via DERP(hkg) in 68ms'
+    Add-TestResult 'Tailscale路由解析-局域网直连' ($pLan -and $pLan.Mode -eq 'LAN')
+    Add-TestResult 'Tailscale路由解析-公网P2P直连' ($pWan -and $pWan.Mode -eq 'Direct')
+    Add-TestResult 'Tailscale路由解析-DERP中继' ($pDerp -and $pDerp.Mode -eq 'DERP' -and $pDerp.Target -eq 'hkg')
+
     if ($script:SelfTestFailures -eq 0) {
         Write-Host ''
         Write-Ok '全部内置自测通过。'
@@ -1472,23 +1909,35 @@ try {
         exit 0
     }
 
-    if ($RawArgs -eq '--setup-share') {
+    if ($RawArgs -eq '--setup-share' -or $RawArgs -like '--setup-share-b64 *') {
+        $activeReqPath = $SetupReqPath
+        $activeResPath = $SetupResPath
         try {
+            if ($RawArgs -like '--setup-share-b64 *') {
+                $b64 = $RawArgs.Substring('--setup-share-b64 '.Length).Trim()
+                $activeReqPath = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
+            }
             Write-Host '[信息] 正在配置本机共享，请稍候（不要点击或拖动此窗口，否则控制台会暂停）...'
             if (-not (Test-IsAdmin)) { throw '共享配置模式需要管理员权限。' }
-            if (-not (Test-Path -LiteralPath $SetupReqPath)) { throw '找不到共享配置请求文件（可能并非由本工具主界面拉起）。' }
-            $reqText = [System.IO.File]::ReadAllText($SetupReqPath, [System.Text.Encoding]::UTF8)
+            if (-not (Test-Path -LiteralPath $activeReqPath)) { throw '找不到共享配置请求文件（可能并非由本工具主界面拉起）。' }
+            $reqText = [System.IO.File]::ReadAllText($activeReqPath, [System.Text.Encoding]::UTF8)
             $req = $reqText | ConvertFrom-Json
+            if ($req.PSObject.Properties.Name -contains 'ResultPath' -and -not [string]::IsNullOrWhiteSpace([string]$req.ResultPath)) {
+                $activeResPath = [string]$req.ResultPath
+            }
             $r = Invoke-ShareSetupCore -Path ([string]$req.Path) -OwnerSid ([string]$req.OwnerSid) -RotatePassword:([bool]$req.RotatePassword)
-            $resObj = [ordered]@{ ok = $true; path = $r.Path; ip = $r.IP }
-            [System.IO.File]::WriteAllText($SetupResPath, ($resObj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+            $resObj = [ordered]@{ ok = $true; path = $r.Path; ip = $r.IP; interfaceAlias = $r.InterfaceAlias }
+            $resDir = Split-Path -Parent $activeResPath
+            if ($resDir -and -not (Test-Path -LiteralPath $resDir)) { New-Item -ItemType Directory -Path $resDir -Force | Out-Null }
+            [System.IO.File]::WriteAllText($activeResPath, ($resObj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
             Write-Ok "共享配置完成：$($r.Path)  ->  \\$($r.IP)\$ShareName"
             exit 0
         } catch {
             $resObj = [ordered]@{ ok = $false; error = $_.Exception.Message }
             try {
-                if (-not (Test-Path -LiteralPath $SetupReqDir)) { New-Item -ItemType Directory -Path $SetupReqDir -Force | Out-Null }
-                [System.IO.File]::WriteAllText($SetupResPath, ($resObj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+                $resDir = Split-Path -Parent $activeResPath
+                if ($resDir -and -not (Test-Path -LiteralPath $resDir)) { New-Item -ItemType Directory -Path $resDir -Force | Out-Null }
+                [System.IO.File]::WriteAllText($activeResPath, ($resObj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
             } catch { }
             Write-Err "共享配置失败：$($_.Exception.Message)"
             exit 1

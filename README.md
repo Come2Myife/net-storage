@@ -11,6 +11,10 @@
 
 ### 更新记录
 
+- 2026-12-31（安全加固与 Bug 修复）：
+  - **Bug 修复**：修复 `Mount-PeerShare` 首次挂载新配对设备时因 `LastConnected` 属性不存在抛出异常的问题；修复存在无盘符 UNC 会话（`LocalPath` 为空）时覆盖盘符导致挂载失败以及 `1219` 重试无法清理 `IPC$` 的问题；已正常挂载时改为直接复用，避免打断正在传输的文件；精确化 `Get-SmbShareHint` 错误码正则，避免 IP/端口号误触发；修复非管理员运行 `--check` / `[R]` 时误报 `SMB 共享存在: False`；挂载改为非持久化（`-Persistent $false`）避免对端离线重启卡顿资源管理器；RDP 用户名改为按对端设备保存，避免多设备切换串用。
+  - **安全加固**：SMB（445）与 RDP（3389）的 Tailscale 防火墙规则新增绑定 Tailscale 虚拟网卡（`-InterfaceAlias`），防止运营商 CGNAT（`100.64.0.0/10`）网段冲突暴露；在 Windows 登录界面隐藏 `TailShare` 账号并禁止其本地/RDP 交互式登录（仅允许网络 SMB 登录）；SMB 挂载改用 `New-SmbMapping`、RDP 凭据保存改用 `Advapi32!CredWriteW`，彻底避免明文密码出现在命令行参数中；`host.json` 改为先收紧目录 ACL 再写入，消除短暂暴露窗口；切换共享目录时自动清理旧目录根的 `TailShare` ACE；提权交接改用 PowerShell `-EncodedCommand` + 显式临时文件路径，支持 UAC 切换管理员账号并避免路径特殊字符解析问题。
+  - **可观测性增强**：状态栏与 `--check` 新增 Tailscale 路由状态检测（区分局域网直连、公网 P2P 直连与 DERP 中继绕行）。
 - 2026-12-31：修复首次配置共享时报错 `Cannot validate argument on parameter 'Description'`。原因是 `New-LocalUser -Description` 限制最多 48 个字符，原描述为 60 个字符；已把 `TailShare` 本地账号描述缩短为 `Tailnet SMB share (WinRDPAutoConnectPlus)`（41 字符），同时缩短了 SMB 共享描述（29 字符）和防火墙规则描述（35 字符）。
 - 2026-12-31：优化共享配置体验。提权辅助 cmd 窗口改为隐藏，避免出现“空白管理员 cmd 窗口”；同时明确提示不要点击/拖动控制台。若旧版运行过程中管理员窗口标题出现“选择”，说明控制台被鼠标拖选进入“快速编辑/选择”暂停状态，按 `Esc` 或 `Enter` 即可恢复；本机共享配置实际已完成时也可直接关闭该窗口。
 
@@ -45,7 +49,7 @@
 | `%LOCALAPPDATA%\WinRDPAutoConnectPlus\config.json` | 客户端配置：默认对端、已配对设备、DPAPI 加密后的共享密码、RDP 目标 |
 | `%LOCALAPPDATA%\WinRDPAutoConnectPlus\profiles\*.rdp` | 自动生成的 RDP 连接文件 |
 | `%ProgramData%\WinRDPAutoConnectPlus\host.json` | 主机端共享配置和配对密码（仅 SYSTEM / Administrators 可写，当前用户只读） |
-| `%TEMP%\WinRDPAutoConnectPlus\setup-*.json` | 提权配置时的临时请求/结果文件（不含密码） |
+| `%LOCALAPPDATA%\WinRDPAutoConnectPlus\tmp\setup-*.json` | 提权配置时的临时请求/结果文件（不含密码，完成后自动清理） |
 
 ---
 
@@ -68,10 +72,10 @@
 | 安全措施 | 说明 |
 |---|---|
 | 网络层 | Tailscale WireGuard 端到端加密；不开放任何公网监听端口，无需路由器映射 |
-| 防火墙 | 新增入站规则 `TailShare-SMB-Tailscale`，仅允许源地址 `100.64.0.0/10`（Tailscale 网段）访问 TCP 445；公网和普通局域网不能直接访问 |
+| 防火墙 | 新增入站规则 `TailShare-SMB-Tailscale`，仅允许来自 **Tailscale 虚拟网卡** 且源地址为 `100.64.0.0/10` 的流量访问 TCP 445；公网、普通局域网及运营商 CGNAT 均不能直接访问 |
 | SMB 加密 | 共享使用 SMB3 `EncryptData = true`（Windows 10/11 Pro 支持），即使隧道内也是二次加密 |
-| 独立账号 | 共享使用本机新建的 `TailShare` 账号（普通 Users 用户，不是管理员），**不需要也不使用你的 Windows 登录密码** |
-| 随机强密码 | `TailShare` 密码为 28 位随机字母数字，不落盘明文到客户端；主机端 `host.json` 由 ACL 保护 |
+| 独立账号 | 共享使用本机新建的 `TailShare` 账号（不加入 Administrators 或 Users 组、在 Windows 登录界面隐藏、禁止本地与 RDP 交互式登录，仅允许 SMB 网络登录），**不需要也不使用你的 Windows 登录密码** |
+| 随机强密码 | `TailShare` 密码为 28 位无偏差随机字母数字；主机端先收紧目录 ACL 再写入 `host.json`；客户端挂载走 `New-SmbMapping`、RDP 凭据走 `CredWriteW` API，均不通过命令行参数传递明文密码 |
 | 配对码 | `TSF1-...` 是包含主机名、Tailscale IP、共享名、账号、密码的 Base64URL 编码；**等同于密码**，请勿泄露 |
 | 客户端凭据 | 密码用 Windows DPAPI（CurrentUser 范围）加密后保存在你的用户目录，只有当前 Windows 用户可以解密 |
 | 最小权限 | 脚本只用 `TailShare` 账号的共享权限 + 所选目录的 NTFS 权限；共享重建时自动清理旧共享和旧防火墙规则 |
@@ -87,7 +91,7 @@
 
 - 两台电脑都安装了 Tailscale、登录**同一个 Tailscale 账号**，并且 `tailscale status` 中能看到对方；
 - 两台都开机并在线；
-- 执行共享配置时需要管理员账号（会弹 UAC，点“是”；请用当前登录的同一账号同意 UAC，不要切换到其他管理员账号，否则临时交接文件路径不一致）；
+- 执行共享配置时需要管理员账号（会弹 UAC，点“是”；已支持通过显式路径交接，普通用户切换管理员账号同意 UAC 也可正常完成）；
 - 两台都放有**同一个新版脚本**（拷贝 `一键安全远程连接-数据互通版.bat` 过去；不要覆盖旧版脚本）。
 
 ### 步骤（以 A、B 两台为例）
@@ -206,10 +210,11 @@ Windows 主机配置好共享后，Mac 也可以直接访问：
 以下操作需要管理员 PowerShell；只清理本工具的产物，不影响旧版 RDP 配置：
 
 ```powershell
-# 1) 删除共享、防火墙规则、共享账号
+# 1) 删除共享、防火墙规则、共享账号及登录隐藏项
 Remove-SmbShare -Name TailShare -Force -ErrorAction SilentlyContinue
 Remove-NetFirewallRule -DisplayName 'TailShare-SMB-Tailscale' -ErrorAction SilentlyContinue
 Remove-LocalUser -Name TailShare -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList' -Name 'TailShare' -ErrorAction SilentlyContinue
 
 # 2) 删除主机端配置（共享密码）
 Remove-Item -LiteralPath "$env:ProgramData\WinRDPAutoConnectPlus" -Recurse -Force -ErrorAction SilentlyContinue
@@ -235,13 +240,9 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\WinRDPAutoConnectPlus" -Recurse -For
 
 - PowerShell 语法解析：通过（0 错误）
 - 批量文件编码/行尾：UTF-8（无 BOM）+ CRLF
-- 内置 `--selftest`：DPAPI 往返、配对码编码/解码、非法配对码拒绝、端口探测失败等 11 项全部通过
-- `--check`：能正确识别 Tailscale 在线、RDP 已有配置、旧版配置存在、对端离线
-- Mock 测试（替换管理员专用命令）：共享配置核心流程通过 19 项断言，包括：
-  - 首次配置创建 `TailShare` 账号、共享（`EncryptData=True`）、NTFS 权限（账号 + 当前用户 SID）、防火墙规则（仅 `100.64.0.0/10`）
-  - 更改共享目录保留原密码；`RotatePassword` 才更换密码
-  - 配对码能正确还原主机名、共享名、账号、密码
-  - 非管理员调用被拒绝
+- 内置 `--selftest`：DPAPI 往返、配对码编解码、密码格式、SMB 错误正则抗误判、Tailscale 路由解析（LAN/Direct/DERP）、端口探测失败等 18 项全部通过
+- `--check`：非管理员模式下通过 `Win32_Share` 准确识别 SMB 共享存在状态、防火墙网卡绑定与对端直连/DERP 路由状态
+- Mock 测试（13 项断言全通过）：无盘符 UNC 映射与 `1219` 重试清理、已挂载盘复用、`New-SmbMapping -Persistent $false`、`WinCredNative` 编译、多设备 `RdpUsername` 隔离、防火墙网卡绑定、隐藏登录账号、禁止交互式登录、先收紧目录 ACL 再写 `host.json`、切换目录清理旧 ACE 与保留原密码
 - UI 渲染函数（菜单标题、环境自检、配对码显示）带临时配置运行无异常
 - 真机管理员配置已实际执行成功：`TailShare` 本地账号、`TailShare` SMB 共享、仅 Tailscale 网段的防火墙规则以及 `host.json` 均已创建（可在主机运行 `--check` 或菜单 `[R]` 复核）
 
