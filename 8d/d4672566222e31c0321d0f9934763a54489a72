@@ -1,0 +1,26 @@
+.gitattributes
+  s_4de6c1cc1efabd::t_dcb39eab238fc8 2-3
+一键安全远程连接-数据互通版.bat
+  s_4de6c1cc1efabd::t_758896236fec81 1-1518
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "5.30.16",
+  "base_commit_sha": "8dd4672566222e31c0321d0f9934763a54489a72",
+  "prompts": {},
+  "sessions": {
+    "s_4de6c1cc1efabd": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d36552c0bffdhmjsTrD6RFubRo",
+        "model": "deepseek-v4.1-flash-1214"
+      },
+      "human_author": "ZengHan <zengdehang1@huawei.com>",
+      "custom_attributes": {
+        "stats_models": {"deepseek-v4.1-flash-1214":{"additions":2,"deletions":2}},
+        "stats_total_additions": 2,
+        "stats_total_deletions": 2
+      }
+    }
+  }
+}
