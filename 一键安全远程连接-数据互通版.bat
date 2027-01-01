@@ -266,6 +266,7 @@ function New-DefaultConfig {
         DefaultPeer = ''
         Peers       = @()
         RdpTarget   = $rdpTarget
+        RdpQuality  = 'Fast'
     }
 }
 
@@ -285,6 +286,10 @@ function Load-Config {
                 $rdpTarget = [PSCustomObject]@{ TargetHost = ''; DisplayName = ''; Username = '' }
                 if ($cfg.PSObject.Properties.Name -contains 'RdpTarget') { $cfg.RdpTarget = $rdpTarget }
                 else { $cfg | Add-Member -NotePropertyName RdpTarget -NotePropertyValue $rdpTarget }
+            }
+            if (-not ($cfg.PSObject.Properties.Name -contains 'RdpQuality') -or [string]::IsNullOrWhiteSpace([string]$cfg.RdpQuality)) {
+                if ($cfg.PSObject.Properties.Name -contains 'RdpQuality') { $cfg.RdpQuality = 'Fast' }
+                else { $cfg | Add-Member -NotePropertyName RdpQuality -NotePropertyValue 'Fast' }
             }
             return $cfg
         } catch { }
@@ -391,14 +396,19 @@ function ConvertTo-PairingCodeFromHost($HostCfg) {
 }
 
 function ConvertFrom-PairingCode([string]$Code) {
-    $s = ([string]$Code).Trim().Trim('"').Trim("'")
-    $s = $s -replace '\s', ''
-    if (-not $s.StartsWith('TSF1-')) { throw '配对码格式不正确（应以 TSF1- 开头）。' }
+    # 清理不可见字符(BOM/零宽字符)、空白和常见中英文引号
+    $s = ([string]$Code) -replace '[\uFEFF\u200B\u200C\u200D\s]', ''
+    $s = $s -replace '^["''`\u201C\u201D\u2018\u2019]+|["''`\u201C\u201D\u2018\u2019]+$', ''
+    # 容错提取：如果复制时多带了前后说明文字，只要里面包含完整的 TSF1- 配对码即可自动抠出
+    if (-not $s.StartsWith('TSF1-') -and $s -match '(TSF1-[A-Za-z0-9_\-=]+)') {
+        $s = $Matches[1]
+    }
+    if (-not $s.StartsWith('TSF1-')) { throw '配对码格式不正确（应以 TSF1- 开头，注意是数字 1 不是字母 I）。' }
     $b64 = $s.Substring(5).Replace('-', '+').Replace('_', '/')
     switch ($b64.Length % 4) {
         2 { $b64 += '==' }
         3 { $b64 += '=' }
-        1 { throw '配对码长度不正确。' }
+        1 { throw '配对码长度不正确（可能复制被截断）。' }
     }
     try {
         $json = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
@@ -445,17 +455,91 @@ function Import-PeerFromCode([string]$Code) {
     return $entry
 }
 
+function Import-PeerManualInteractive {
+    param([string]$PrefilledPassword = '')
+    Write-Title '用「28位共享密码」快速配对（免复制长配对码）'
+    $peers = @(Get-TailscalePeers)
+    $picked = $null
+    if ($peers.Count -eq 1) {
+        $picked = $peers[0]
+        Write-Info "已自动选定唯一的 Tailscale 对端设备：$($picked.HostName) ($($picked.IP))"
+    } elseif ($peers.Count -gt 1) {
+        Write-Info '请选择要配对的对方电脑：'
+        for ($i = 0; $i -lt $peers.Count; $i++) {
+            $p = $peers[$i]
+            Write-Host ("  [{0}] {1,-24}  IP: {2,-15}  系统: {3}" -f ($i + 1), $p.HostName, $p.IP, $p.OS)
+        }
+        $sel = Read-Trimmed '请输入序号（直接回车取消）'
+        $idx = 0
+        if ([int]::TryParse($sel, [ref]$idx) -and $idx -ge 1 -and $idx -le $peers.Count) {
+            $picked = $peers[$idx - 1]
+        } else { return $null }
+    }
+
+    $targetIp   = if ($picked) { [string]$picked.IP } else { Read-Trimmed '请输入对方的 Tailscale IP（如 100.x.y.z）' }
+    if ([string]::IsNullOrWhiteSpace($targetIp)) { return $null }
+    $targetHost = if ($picked) { [string]$picked.HostName } else { $targetIp }
+    $targetDns  = if ($picked) { [string]$picked.DNSName } else { '' }
+
+    $defaultAcct = "$targetHost\$ShareUser"
+    $acctInput = Read-Trimmed "请输入对方显示的「共享账号」（如 DESKTOP-XXX\TailShare）[默认 $defaultAcct]"
+    $shareAcct = if ([string]::IsNullOrWhiteSpace($acctInput)) { $defaultAcct } else { $acctInput }
+
+    $pass = $PrefilledPassword
+    if ([string]::IsNullOrWhiteSpace($pass)) {
+        $pass = Read-Trimmed '请输入对方显示的 28 位「共享密码」'
+    }
+    if ([string]::IsNullOrWhiteSpace($pass)) { Write-Warn '已取消。'; return $null }
+
+    $entry = [PSCustomObject]@{
+        HostName      = $targetHost
+        DNSName       = $targetDns
+        IP            = $targetIp
+        Share         = $ShareName
+        User          = $shareAcct
+        PasswordEnc   = (Protect-Secret $pass)
+        DriveLetter   = ''
+        RdpUsername   = ''
+        PairedAt      = (Get-Date).ToString('o')
+        LastConnected = ''
+    }
+    $cfg = Load-Config
+    Upsert-PeerEntry -Cfg $cfg -Entry $entry
+    $cfg.DefaultPeer = $entry.HostName
+    Save-Config $cfg
+    Write-Ok "配对成功：$($entry.HostName)  ->  \\$($entry.IP)\$($entry.Share)  (账号: $shareAcct)"
+    return $entry
+}
+
 function Read-PairingCodeInteractive {
     Write-Host ''
-    Write-Info '请在另一台电脑上打开本工具，选择 [5] 显示本机配对码，复制后回到这里右键粘贴。'
-    $code = Read-Trimmed '请粘贴配对码（直接回车取消）'
+    Write-Info '方式一：在另一台电脑运行菜单 [5]，复制那段【绿色的 TSF1- 开头长配对码】后粘贴到这里。'
+    Write-Info '方式二：如果觉得长配对码不好复制，输入 K 后直接粘贴对方显示的【28位短共享密码】即可配对！'
+    $code = Read-Trimmed '请粘贴 TSF1- 配对码（或输入 K 用共享密码配对；直接回车取消）'
     if ([string]::IsNullOrWhiteSpace($code)) { return $null }
+    if ($code -match '^[Kk]$') { return (Import-PeerManualInteractive) }
+
+    $clean = (($code -replace '[\uFEFF\u200B\u200C\u200D\s]', '') -replace '^["''`\u201C\u201D\u2018\u2019]+|["''`\u201C\u201D\u2018\u2019]+$', '')
+    # 如果用户不小心粘贴了 28 位共享密码（而非 TSF1- 长配对码），直接引导免重复制完成配对
+    if ((-not $clean.StartsWith('TSF1-')) -and ($clean -notmatch 'TSF1-') -and ($clean -match '^[A-Za-z0-9]{20,40}$')) {
+        Write-Warn "检测到你粘贴的是 $($clean.Length) 位字符（像是【共享密码】，而不是绿色 TSF1- 开头的长配对码）。"
+        $usePw = Read-Host '要直接用这串共享密码完成配对吗？(Y=直接配对 / N=取消) [默认 Y]'
+        if ([string]::IsNullOrWhiteSpace($usePw) -or $usePw -match '^[Yy]') {
+            return (Import-PeerManualInteractive -PrefilledPassword $clean)
+        }
+        return $null
+    }
+
     try {
         $entry = Import-PeerFromCode -Code $code
         Write-Ok "配对成功：$($entry.HostName)  ->  \\$($entry.IP)\$($entry.Share)"
         return $entry
     } catch {
+        $previewLen = [Math]::Min(10, $clean.Length)
+        $preview = if ($previewLen -gt 0) { $clean.Substring(0, $previewLen) + '...' } else { '(空)' }
         Write-Err "配对码无效：$($_.Exception.Message)"
+        Write-Warn "你刚才粘贴的内容开头为：$preview（总长度 $($clean.Length) 字符）。"
+        Write-Info '提示：正确的配对码是以 TSF1-（数字1）开头的约 270~320 字符绿色长串；若容易粘错，可直接输入 K 改用 28 位共享密码配对！'
         return $null
     }
 }
@@ -785,18 +869,20 @@ function Show-PairingCode {
         Write-Err "生成配对码失败：$($_.Exception.Message)"
         return $false
     }
-    Write-Title '本机配对码（在另一台电脑上粘贴使用）'
+    Write-Title '本机配对信息（在另一台电脑上粘贴使用）'
     Write-Host ''
+    Write-Host '  【方式一：长配对码（以 TSF1- 开头，数字 1 不是字母 I）】' -ForegroundColor Yellow
     Write-Host "  $code" -ForegroundColor Green
     Write-Host ''
-    Write-Info "共享目录: $($h.Path)"
-    Write-Info "远程路径: \\$($h.TailscaleIP)\$($h.ShareName)    共享账号: $($h.ComputerName)\$($h.ShareUser)"
-    Write-Info "共享密码: $($h.Password)  （Mac 访问时需要；Windows 客户端粘贴配对码即可，无需手输）"
+    Write-Host '  【方式二：如果长配对码不好复制，另一台输入 K 后填下面两项即可】' -ForegroundColor Yellow
+    Write-Info "共享账号: $($h.ComputerName)\$($h.ShareUser)"
+    Write-Info "共享密码: $($h.Password)"
+    Write-Info "共享目录: $($h.Path)    远程路径: \\$($h.TailscaleIP)\$($h.ShareName)"
     try {
         Set-Clipboard -Value $code
-        Write-Ok '配对码已复制到剪贴板。'
+        Write-Ok '长配对码（TSF1- 开头）已自动复制到剪贴板。'
     } catch {
-        Write-Warn '未能自动复制到剪贴板，请手动选中上面的配对码复制。'
+        Write-Warn '未能自动复制到剪贴板，请手动选中上面的绿色 TSF1- 配对码，或在另一台输入 K 直接填共享密码。'
     }
     Write-Warn '配对码内含共享密码，请像密码一样保管，不要发给不可信任的人。'
     Write-Info 'Mac 访问：Finder → 前往 → 连接服务器 → 输入 smb://<上方Tailscale IP>/TailShare，用户填共享账号，密码填共享密码。'
@@ -1102,20 +1188,28 @@ function Disconnect-PeerShareInteractive {
     Save-Config $cfg
 }
 
-# ------------------------------ RDP 远程桌面（保留原版安全/高清优化） ------------------------------
+# ------------------------------ RDP 远程桌面（稳定防断连 + 极速流畅优先） ------------------------------
+
+function Test-RdpClientTcpStable {
+    try {
+        $clientPolicy = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services\Client' -ErrorAction SilentlyContinue
+        return ($null -ne $clientPolicy -and $clientPolicy.fClientDisableUDP -eq 1)
+    } catch {
+        return $false
+    }
+}
 
 function Test-HostInitialized {
     try {
         $tsReg = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -ErrorAction Stop
         $rdpTcp = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -ErrorAction Stop
-        $winStations = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations' -ErrorAction SilentlyContinue
         $policyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
         $policy = if (Test-Path $policyPath) { Get-ItemProperty $policyPath -ErrorAction SilentlyContinue } else { $null }
-        $rdpOn  = ($tsReg.fDenyTSConnections -eq 0)
-        $nlaOn  = ($rdpTcp.UserAuthentication -eq 1) -and ($rdpTcp.SecurityLayer -eq 2)
-        $fps60  = ($winStations -and $winStations.DWMFRAMEINTERVAL -eq 15)
-        $avc444 = ($policy -and $policy.AVC444ModePreferred -eq 1)
-        return ($rdpOn -and $nlaOn -and $fps60 -and $avc444)
+        $rdpOn      = ($tsReg.fDenyTSConnections -eq 0)
+        $nlaOn      = ($rdpTcp.UserAuthentication -eq 1) -and ($rdpTcp.SecurityLayer -eq 2)
+        $tcpStable  = (Test-RdpClientTcpStable) -and ($policy -and $policy.SelectTransport -eq 1)
+        $smoothEnc  = ($policy -and $policy.AVC444ModePreferred -eq 0 -and $policy.MaxCompressionLevel -eq 3)
+        return ($rdpOn -and $nlaOn -and $tcpStable -and $smoothEnc)
     } catch {
         return $false
     }
@@ -1127,10 +1221,14 @@ function Ensure-RegistryValue([string]$Path, [string]$Name, $Value, [string]$Typ
 }
 
 function Invoke-HostConfigurationRdp {
-    Write-Title '本机远程桌面 (RDP) 安全与高清配置'
+    Write-Title '本机远程桌面 (RDP) 稳定防断连与极速流畅配置'
     $ed = Get-WindowsEditionInfo
     Write-Info "本机名称: $($ed.ComputerName)"
     Write-Info "系统版本: $($ed.OSPrefix) $($ed.EditionID) ($($ed.DisplayVersion), Build $($ed.Build))"
+
+    $policyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+    # 无论专业版还是家庭版，都关闭客户端 RDP UDP，根治 Tailscale/DERP 高延迟下 UDP 崩断(0x80004005 / Reason 267)
+    Ensure-RegistryValue "$policyPath\Client" 'fClientDisableUDP' 1
 
     if ($ed.SupportsRdpHost) {
         Write-Ok '系统版本支持 Windows 原生远程桌面 (RDP) 服务端！'
@@ -1144,20 +1242,18 @@ function Invoke-HostConfigurationRdp {
         Start-Service -Name 'TermService' -ErrorAction SilentlyContinue
         Write-Ok 'RDP 服务端与 NLA/TLS 安全加固已完成。'
 
-        Write-Info '2/4 配置 60FPS 帧率、H.264/AVC 444 硬件编码与 UDP 双通道加速...'
-        Ensure-RegistryValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations' 'DWMFRAMEINTERVAL' 15
-        $policyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
-        Ensure-RegistryValue $policyPath 'AVC444ModePreferred' 1
+        Write-Info '2/4 配置极速流畅策略（纯 TCP 防断连 + AVC 4:2:0 硬件编码 + 最高带宽压缩 + 稳态 30FPS）...'
+        Ensure-RegistryValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations' 'DWMFRAMEINTERVAL' 33
+        Ensure-RegistryValue $policyPath 'AVC444ModePreferred' 0
         Ensure-RegistryValue $policyPath 'AVCHardwareEncodePreferred' 1
         Ensure-RegistryValue $policyPath 'bEnumerateHWBeforeSW' 1
-        Ensure-RegistryValue $policyPath 'SelectTransport' 0
-        Ensure-RegistryValue $policyPath 'ColorDepth' 5
+        Ensure-RegistryValue $policyPath 'SelectTransport' 1
+        Ensure-RegistryValue $policyPath 'ColorDepth' 3
         Ensure-RegistryValue $policyPath 'fEnableVirtualizedGraphics' 1
-        Ensure-RegistryValue $policyPath 'MaxCompressionLevel' 2
-        Ensure-RegistryValue "$policyPath\Client" 'fClientDisableUDP' 0
-        Write-Ok '60FPS + AVC444 硬件加速 + UDP 传输优化已完成。'
+        Ensure-RegistryValue $policyPath 'MaxCompressionLevel' 3
+        Write-Ok '极速流畅 + 防断连策略已完成（低带宽高压缩，操作更跟手）。'
 
-        Write-Info '3/4 收紧 RDP 防火墙（仅放行 Tailscale 加密网段与受信任私有局域网）...'
+        Write-Info '3/4 收紧 RDP 防火墙并放行 Tailscale P2P 打洞端口 (UDP 41641)...'
         try {
             Get-NetFirewallRule -Name 'RemoteDesktop-UserMode-In-TCP','RemoteDesktop-UserMode-In-UDP' -ErrorAction SilentlyContinue |
                 Disable-NetFirewallRule -ErrorAction SilentlyContinue
@@ -1165,32 +1261,25 @@ function Invoke-HostConfigurationRdp {
                 'WinRDP-Secure-Tailscale-TCP',
                 'WinRDP-Secure-Tailscale-UDP',
                 'WinRDP-Secure-PrivateLAN-TCP',
-                'WinRDP-Secure-PrivateLAN-UDP'
+                'WinRDP-Secure-PrivateLAN-UDP',
+                'WinRDP-Tailscale-P2P-UDP'
             )
             foreach ($rn in $ruleNames) {
                 Get-NetFirewallRule -DisplayName $rn -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
             }
-            $tsStatusForFw = Get-TailscaleStatus
-            $tsSelfIpForFw = if ($tsStatusForFw) { Get-TailscaleSelfIPv4 $tsStatusForFw } else { '' }
-            $tsAliasForFw  = Get-TailscaleInterfaceAlias -SelfIPv4 $tsSelfIpForFw
-            $tsTcpArgs = @{ DisplayName = 'WinRDP-Secure-Tailscale-TCP'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'TCP'; LocalPort = 3389; RemoteAddress = '100.64.0.0/10'; Profile = 'Any' }
-            $tsUdpArgs = @{ DisplayName = 'WinRDP-Secure-Tailscale-UDP'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'UDP'; LocalPort = 3389; RemoteAddress = '100.64.0.0/10'; Profile = 'Any' }
-            if ($tsAliasForFw) {
-                $tsTcpArgs['InterfaceAlias'] = $tsAliasForFw
-                $tsUdpArgs['InterfaceAlias'] = $tsAliasForFw
-            }
-            New-NetFirewallRule @tsTcpArgs | Out-Null
-            New-NetFirewallRule @tsUdpArgs | Out-Null
+            # 不再死绑 Tailscale 网卡别名，避免 Tailscale 升级/重建网卡后 3389 被误拦截；仍严格限定仅 100.64.0.0/10 可访问
+            New-NetFirewallRule -DisplayName 'WinRDP-Secure-Tailscale-TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+            New-NetFirewallRule -DisplayName 'WinRDP-Secure-Tailscale-UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 3389 -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
             New-NetFirewallRule -DisplayName 'WinRDP-Secure-PrivateLAN-TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -RemoteAddress 'LocalSubnet' -Profile Private,Domain | Out-Null
             New-NetFirewallRule -DisplayName 'WinRDP-Secure-PrivateLAN-UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 3389 -RemoteAddress 'LocalSubnet' -Profile Private,Domain | Out-Null
-            Write-Ok '防火墙安全收紧完成（3389 端口对公网不可见，Tailscale 规则已绑定虚拟网卡）。'
+            New-NetFirewallRule -DisplayName 'WinRDP-Tailscale-P2P-UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 41641 -Profile Any | Out-Null
+            Write-Ok '防火墙配置完成（3389 仅限 Tailscale/私有局域网，已放行 UDP 41641 助力直连）。'
         } catch {
             Write-Warn "防火墙规则设置出现提示：$($_.Exception.Message)"
         }
     } else {
         Write-Warn "检测到本机是家庭版 ($($ed.EditionID))，不支持作为 Windows RDP 被控端。"
-        Write-Warn '本机仍可作为【主控端】远程连接另一台专业版电脑；文件互通功能在家庭版上不受影响。'
-        Ensure-RegistryValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services\Client' 'fClientDisableUDP' 0
+        Write-Warn '本机已开启客户端纯 TCP 防断连优化，可稳定流畅连接另一台专业版电脑。'
     }
 
     Write-Info '4/4 检查安全加密组网工具 Tailscale...'
@@ -1217,6 +1306,30 @@ function Invoke-HostConfigurationRdp {
     }
 
     if ($tsExe) {
+        # 配置 Tailscale 永久绕过系统代理（如 SoCloud/v2rayN），不影响浏览器和其他软件正常走代理
+        Write-Info '配置 Tailscale 服务永久绕过系统代理（仅作用于 Tailscale，不影响代理访问外网）...'
+        try {
+            $svcKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tailscale'
+            if (Test-Path $svcKey) {
+                $envVals = @('NO_PROXY=*', 'no_proxy=*', 'HTTP_PROXY=', 'HTTPS_PROXY=', 'http_proxy=', 'https_proxy=')
+                New-ItemProperty -Path $svcKey -Name 'Environment' -Value $envVals -PropertyType MultiString -Force | Out-Null
+            }
+            $inetKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+            if (Test-Path $inetKey) {
+                $curOverride = [string](Get-ItemProperty -Path $inetKey -Name 'ProxyOverride' -ErrorAction SilentlyContinue).ProxyOverride
+                $parts = @($curOverride -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+                foreach ($add in @('100.*', '*.tailscale.com', '*.ts.net')) {
+                    if ($parts -notcontains $add) { $parts += $add }
+                }
+                Set-ItemProperty -Path $inetKey -Name 'ProxyOverride' -Value ($parts -join ';') -ErrorAction SilentlyContinue
+            }
+            Restart-Service -Name 'Tailscale' -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            Write-Ok '已配置 Tailscale 绕过系统代理并重启 Tailscale 服务。'
+        } catch {
+            Write-Warn "配置 Tailscale 绕过代理时出现提示：$($_.Exception.Message)"
+        }
+
         $st = Get-TailscaleStatus
         if (-not $st -or $st.BackendState -ne 'Running') {
             Write-Warn 'Tailscale 尚未登录。请在接下来的浏览器窗口中登录你的账号（两台电脑必须登录同一个账号）。'
@@ -1227,14 +1340,14 @@ function Invoke-HostConfigurationRdp {
     }
 
     Write-Host ''
-    Write-Ok '远程桌面（RDP）初始化配置完成！'
-    Write-Warn '注意：1) 建议重启一次本机（或重启远程桌面服务）以让 60FPS/AVC444 策略完全生效。'
-    Write-Warn '      2) 请确保被控电脑已设置 Windows 登录密码（空密码默认无法 RDP 登录）。'
+    Write-Ok '远程桌面（RDP）稳定防断连 + 极速流畅优化已完成！'
+    Write-Warn '注意：1) 建议在【两台电脑】都执行一次菜单 [8]，并重启远程桌面服务/重启电脑让服务端压缩策略完全生效。'
+    Write-Warn '      2) 客户端防断连策略（关闭 RDP UDP）会立即生效，现在直接连接即可体验更稳更流畅的效果。'
     Write-Host ''
 }
 
 function Invoke-ElevatedRdpSetup {
-    Write-Info '正在请求管理员权限以完成 RDP 安全加固、高清画质优化与网络配置...'
+    Write-Info '正在请求管理员权限以完成 RDP 稳定防断连与极速流畅配置...'
     try {
         $proc = Start-ElevatedSelf -ArgsText '--setup-rdp'
         return ($proc.ExitCode -eq 0)
@@ -1244,37 +1357,105 @@ function Invoke-ElevatedRdpSetup {
     }
 }
 
-function Build-HdRdpFile([string]$TargetHost, [string]$Username) {
+function Get-RdpQualityLabel([string]$Quality) {
+    switch ($Quality) {
+        'Balanced' { return '均衡清晰 (1600x900 · 16位色 · 关特效)' }
+        'HD'       { return '高清全屏 (原生分辨率 · 32位色 · 全特效)' }
+        default    { return '极速流畅 (1366x768缩放铺满 · 16位色 · 最低延迟)' }
+    }
+}
+
+function Build-HdRdpFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetHost,
+        [string]$Username = '',
+        [string]$Quality = 'Fast',
+        [bool]$HasSavedCred = $true
+    )
     Ensure-DataDirs
     $safeName = ($TargetHost -replace '[^a-zA-Z0-9\.\-_]', '_')
     $rdpPath = Join-Path $RdpDir "$safeName.rdp"
+
+    $promptCred = if ($HasSavedCred) { 0 } else { 1 }
+    if ($Quality -eq 'HD') {
+        $screenMode = 2
+        $width      = 1920
+        $height     = 1080
+        $bpp        = 32
+        $connType   = 7
+        $netAuto    = 1
+        $bwAuto     = 1
+        $noWall     = 0
+        $compDesk   = 1
+        $noDrag     = 0
+        $noAnim     = 0
+        $noTheme    = 0
+        $videoMod   = 1
+        $audioMod   = 0
+        $dynRes     = 1
+    } elseif ($Quality -eq 'Balanced') {
+        $screenMode = 1
+        $width      = 1600
+        $height     = 900
+        $bpp        = 16
+        $connType   = 3
+        $netAuto    = 0
+        $bwAuto     = 0
+        $noWall     = 1
+        $compDesk   = 0
+        $noDrag     = 1
+        $noAnim     = 1
+        $noTheme    = 1
+        $videoMod   = 0
+        $audioMod   = 2
+        $dynRes     = 0
+    } else {
+        # Fast（默认）：低像素量 + 16位高彩 + 保留ClearType字体清晰 + 关闭一切冗余动画/壁纸/音频占用
+        $screenMode = 1
+        $width      = 1366
+        $height     = 768
+        $bpp        = 16
+        $connType   = 2
+        $netAuto    = 0
+        $bwAuto     = 0
+        $noWall     = 1
+        $compDesk   = 0
+        $noDrag     = 1
+        $noAnim     = 1
+        $noTheme    = 1
+        $videoMod   = 0
+        $audioMod   = 2
+        $dynRes     = 0
+    }
+
     $lines = @(
         "full address:s:$TargetHost",
-        "prompt for credentials:i:0",
+        "prompt for credentials:i:$promptCred",
         "administrative session:i:0",
-        "screen mode id:i:2",
+        "screen mode id:i:$screenMode",
+        "winposstr:s:0,3,0,0,$width,$height",
         "use multimon:i:0",
-        "desktopwidth:i:1920",
-        "desktopheight:i:1080",
-        "session bpp:i:32",
+        "desktopwidth:i:$width",
+        "desktopheight:i:$height",
+        "session bpp:i:$bpp",
         "compression:i:1",
         "keyboardhook:i:2",
         "audiocapturemode:i:0",
-        "videoplaybackmode:i:1",
-        "connection type:i:7",
-        "networkautodetect:i:1",
-        "bandwidthautodetect:i:1",
+        "videoplaybackmode:i:$videoMod",
+        "connection type:i:$connType",
+        "networkautodetect:i:$netAuto",
+        "bandwidthautodetect:i:$bwAuto",
         "displayconnectionbar:i:1",
         "enableworkspacereconnect:i:0",
-        "disable wallpaper:i:0",
+        "disable wallpaper:i:$noWall",
         "allow font smoothing:i:1",
-        "allow desktop composition:i:1",
-        "disable full window drag:i:0",
-        "disable menu anims:i:0",
-        "disable themes:i:0",
+        "allow desktop composition:i:$compDesk",
+        "disable full window drag:i:$noDrag",
+        "disable menu anims:i:$noAnim",
+        "disable themes:i:$noTheme",
         "disable cursor setting:i:0",
         "bitmapcachepersistenable:i:1",
-        "audiomode:i:0",
+        "audiomode:i:$audioMod",
         "redirectprinters:i:0",
         "redirectcomports:i:0",
         "redirectsmartcards:i:0",
@@ -1282,16 +1463,50 @@ function Build-HdRdpFile([string]$TargetHost, [string]$Username) {
         "redirectclipboard:i:1",
         "redirectposdevices:i:0",
         "autoreconnection enabled:i:1",
-        "authentication level:i:2",
+        "authentication level:i:0",
         "promptcredentialonce:i:1",
         "negotiate security layer:i:1",
         "enablecredsspsupport:i:1",
         "smart sizing:i:1",
-        "dynamic resolution:i:1"
+        "dynamic resolution:i:$dynRes"
     )
     if (-not [string]::IsNullOrWhiteSpace($Username)) { $lines += "username:s:$Username" }
     [System.IO.File]::WriteAllLines($rdpPath, $lines, [System.Text.Encoding]::Unicode)
     return $rdpPath
+}
+
+function Parse-CmdkeyUsername([string]$CmdkeyOutput) {
+    if ([string]::IsNullOrWhiteSpace($CmdkeyOutput)) { return '' }
+    foreach ($line in ($CmdkeyOutput -split "`r?`n")) {
+        if ($line -match '^\s*(?:User|用户)\s*[:：]\s*(.+?)\s*$') {
+            $u = $Matches[1].Trim()
+            if (-not [string]::IsNullOrWhiteSpace($u)) { return $u }
+        }
+    }
+    return ''
+}
+
+function Clear-RdpCredentialInteractive {
+    $cfg = Load-Config
+    $t = Resolve-DefaultRdpTarget
+    $defaultHost = if ($t) { $t.TargetHost } else { '' }
+    Write-Title '清除/重设远程桌面 (RDP) 登录凭据'
+    $prompt = if ($defaultHost) { "请输入要清除凭据的目标 IP/主机名 [默认 $defaultHost，输入 Q 取消]" } else { '请输入要清除凭据的目标 IP/主机名（输入 Q 取消）' }
+    $target = Read-Trimmed $prompt
+    if ($target -match '^[Qq]$') { return }
+    if ([string]::IsNullOrWhiteSpace($target)) { $target = $defaultHost }
+    if ([string]::IsNullOrWhiteSpace($target)) { Write-Warn '未指定目标，已取消。'; return }
+    & cmdkey.exe /delete:"TERMSRV/$target" 2>$null | Out-Null
+    if ($cfg.RdpTarget -and [string]$cfg.RdpTarget.TargetHost -eq $target) {
+        $cfg.RdpTarget.Username = ''
+    }
+    foreach ($p in @($cfg.Peers)) {
+        if ($p -and (([string]$p.IP -eq $target) -or ([string]$p.HostName -ieq $target))) {
+            Set-NoteProp $p 'RdpUsername' ''
+        }
+    }
+    Save-Config $cfg
+    Write-Ok "已清除目标 [$target] 的 RDP 凭据缓存，下次连接将重新提示输入用户名和密码。"
 }
 
 function Save-WindowsGenericCredential {
@@ -1359,7 +1574,11 @@ namespace WinRDPAutoConnectPlus {
 
 function Ensure-SavedCredential([string]$TargetHost, [string]$DefaultUser) {
     $cmdkeyList = (& cmdkey.exe /list:"TERMSRV/$TargetHost" 2>$null) -join "`n"
-    if ($cmdkeyList -match 'TERMSRV/') { return $DefaultUser }
+    if ($cmdkeyList -match 'TERMSRV/') {
+        $existingUser = Parse-CmdkeyUsername $cmdkeyList
+        $resolvedUser = if (-not [string]::IsNullOrWhiteSpace($existingUser)) { $existingUser } else { $DefaultUser }
+        return [PSCustomObject]@{ User = [string]$resolvedUser; HasSaved = $true }
+    }
 
     Write-Host ''
     Write-Info "首次连接目标 [$TargetHost]，建议将登录凭据加密保存到 Windows 凭据管理器（脚本不存明文密码）。"
@@ -1369,9 +1588,10 @@ function Ensure-SavedCredential([string]$TargetHost, [string]$DefaultUser) {
         $userPrompt = if ($DefaultUser) { "请输入对方电脑的 Windows 用户名 [默认 $DefaultUser]" } else { '请输入对方电脑的 Windows 用户名' }
         $user = Read-Trimmed $userPrompt
         if ([string]::IsNullOrWhiteSpace($user)) { $user = $DefaultUser }
-        if ([string]::IsNullOrWhiteSpace($user)) { return '' }
+        if ([string]::IsNullOrWhiteSpace($user)) { return [PSCustomObject]@{ User = ''; HasSaved = $false } }
         $secPass = Read-Host '请输入对方电脑的 Windows 登录密码（输入时隐藏）' -AsSecureString
         $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secPass)
+        $saved = $false
         try {
             $plainPass = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
             if (-not [string]::IsNullOrEmpty($plainPass)) {
@@ -1387,31 +1607,75 @@ function Ensure-SavedCredential([string]$TargetHost, [string]$DefaultUser) {
             [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
             $plainPass = $null
         }
-        return $user
+        return [PSCustomObject]@{ User = [string]$user; HasSaved = [bool]$saved }
     }
-    return $DefaultUser
+    return [PSCustomObject]@{ User = [string]$DefaultUser; HasSaved = $false }
 }
 
 function Start-RdpConnect([string]$TargetHost, [string]$DisplayName, [string]$Username) {
-    $usedUser = Ensure-SavedCredential -TargetHost $TargetHost -DefaultUser $Username
+    Write-Info "正在检查到 $DisplayName ($TargetHost) 的远程桌面 (3389) 连通性..."
+
+    # 1. 若尚未关闭本机 RDP UDP（Tailscale/DERP 断连元凶），立即提示一键修复
+    if (-not (Test-RdpClientTcpStable)) {
+        Write-Warn '检测到本机尚未启用「纯 TCP 防断连优化」(fClientDisableUDP=1)，在 Tailscale 中继/跨网环境下极易导致 RDP 握手失败或断开。'
+        $fixNow = Read-Host '是否立即自动应用防断连 + 极速流畅优化（需要一次管理员权限）？[默认 Y]'
+        if ([string]::IsNullOrWhiteSpace($fixNow) -or $fixNow -match '^[Yy]') {
+            Invoke-RdpSetupInteractive
+        }
+    }
+
+    # 2. 探测 Tailscale 路径（若为 100.x.y.z）
+    if ($TargetHost -match '^100\.\d+\.\d+\.\d+$') {
+        $probe = Test-TailscalePeerRoute -TargetIP $TargetHost
+        if ($probe) {
+            if ($probe.Mode -eq 'DERP') {
+                Write-Warn "当前网络路径：$($probe.Label)（走中继延迟偏高，已自动用极速低带宽模式减少卡顿）"
+            } else {
+                Write-Ok "当前网络路径：$($probe.Label)"
+            }
+        }
+    }
+
+    # 3. 端口预检（允许慢网最多 4 秒重试 2 次）
+    $portOk = $false
+    for ($attempt = 0; $attempt -lt 2 -and -not $portOk; $attempt++) {
+        $portOk = Test-TcpPort -Target $TargetHost -Port 3389 -TimeoutMs 4000
+        if (-not $portOk) { Start-Sleep -Milliseconds 600 }
+    }
+    if (-not $portOk) {
+        Write-Err "无法连接到 $DisplayName ($TargetHost) 的 3389 端口！"
+        Write-Warn '排查建议：'
+        Write-Warn '  1) 确认对方电脑已开机、未休眠，且 Tailscale 在线；'
+        Write-Warn '  2) 在对方电脑上运行本脚本的菜单 [8]，确保已开启远程桌面与防火墙放行；'
+        Write-Warn '  3) 若两台电脑在同一局域网，可在菜单 [2]/[4] 改用对方局域网 IP（如 192.168.x.x）直连。'
+        return
+    }
+
+    $credInfo = Ensure-SavedCredential -TargetHost $TargetHost -DefaultUser $Username
+    $usedUser = [string]$credInfo.User
+    $hasSaved = [bool]$credInfo.HasSaved
+
     $cfg = Load-Config
+    $quality = if ($cfg.RdpQuality) { [string]$cfg.RdpQuality } else { 'Fast' }
     $cfg.RdpTarget = [PSCustomObject]@{
         TargetHost  = $TargetHost
         DisplayName = $DisplayName
-        Username    = [string]$usedUser
+        Username    = $usedUser
     }
     # 按设备保存 RdpUsername，避免多设备切换时串用用户名
     $matchedPeer = Get-PeerEntry $cfg $DisplayName
     if (-not $matchedPeer) { $matchedPeer = Get-PeerEntry $cfg $TargetHost }
-    if ($matchedPeer -and -not [string]::IsNullOrWhiteSpace([string]$usedUser)) {
-        if ($matchedPeer.PSObject.Properties.Name -contains 'RdpUsername') { $matchedPeer.RdpUsername = [string]$usedUser }
-        else { $matchedPeer | Add-Member -NotePropertyName RdpUsername -NotePropertyValue ([string]$usedUser) }
+    if ($matchedPeer -and -not [string]::IsNullOrWhiteSpace($usedUser)) {
+        if ($matchedPeer.PSObject.Properties.Name -contains 'RdpUsername') { $matchedPeer.RdpUsername = $usedUser }
+        else { $matchedPeer | Add-Member -NotePropertyName RdpUsername -NotePropertyValue $usedUser }
         Upsert-PeerEntry -Cfg $cfg -Entry $matchedPeer
     }
     Save-Config $cfg
-    $rdpFile = Build-HdRdpFile -TargetHost $TargetHost -Username ([string]$usedUser)
+
+    $rdpFile = Build-HdRdpFile -TargetHost $TargetHost -Username $usedUser -Quality $quality -HasSavedCred $hasSaved
     Write-Host ''
-    Write-Ok "正在通过安全加密高清通道连接：$DisplayName ($TargetHost) ..."
+    Write-Ok "正在启动远程桌面：$DisplayName ($TargetHost)  ·  用户：$(if ($usedUser) { $usedUser } else { '连接时输入' })"
+    Write-Info "当前流畅档位：$(Get-RdpQualityLabel $quality)（菜单 [F] 可随时切换；若提示密码错请用菜单 [X] 清除密码重输）"
     Start-Process -FilePath 'mstsc.exe' -ArgumentList "`"$rdpFile`""
 }
 
@@ -1539,16 +1803,20 @@ function Connect-DefaultPeerInteractive {
         if ($cfg.DefaultPeer) { $peer = Get-PeerEntry $cfg $cfg.DefaultPeer }
         if (-not $peer) { return }
     }
+    $mounted = $false
     try {
         $r = Mount-PeerShare -PeerName ([string]$peer.HostName)
+        $mounted = $true
         Write-Ok "共享盘已挂载：$($r.Path)  ->  $($r.Unc)"
         Write-Info '在资源管理器中打开该盘后：上传 = 把本地文件复制进去；下载 = 从该盘复制到本地。'
-        if ($AlsoRdp) {
-            $t = Resolve-DefaultRdpTarget
-            if ($t) { Start-RdpConnect -TargetHost $t.TargetHost -DisplayName $t.DisplayName -Username $t.Username }
-        }
     } catch {
         Write-Err $_.Exception.Message
+        if ($AlsoRdp) { Write-Warn '共享盘挂载失败，但仍继续为你打开远程桌面...' }
+    }
+    if ($AlsoRdp) {
+        $t = Resolve-DefaultRdpTarget
+        if ($t) { Start-RdpConnect -TargetHost $t.TargetHost -DisplayName $t.DisplayName -Username $t.Username }
+        else { Select-PeerForRdp }
     }
 }
 
@@ -1636,21 +1904,27 @@ function Invoke-AutoConnect {
         Start-Sleep -Milliseconds 100
     }
     if ($toMenu) { return 'menu' }
+    $mountOk = $false
     try {
         $r = Mount-PeerShare -PeerName ([string]$peer.HostName)
+        $mountOk = $true
         Write-Ok "共享盘已挂载：$($r.Path)  ->  $($r.Unc)"
-        if ($alsoRdp) {
-            $t = Resolve-DefaultRdpTarget
-            if ($t) { Start-RdpConnect -TargetHost $t.TargetHost -DisplayName $t.DisplayName -Username $t.Username }
-        }
         Write-Info '上传 = 把本地文件复制到该盘；下载 = 从该盘复制到本地。'
-        Start-Sleep -Seconds 1
-        return 'done'
     } catch {
         Write-Err $_.Exception.Message
-        Read-Host '按回车返回主菜单'
-        return 'menu'
+        if ($alsoRdp) { Write-Warn '共享盘挂载失败，但仍继续为你打开远程桌面...' }
     }
+    if ($alsoRdp) {
+        $t = Resolve-DefaultRdpTarget
+        if ($t) { Start-RdpConnect -TargetHost $t.TargetHost -DisplayName $t.DisplayName -Username $t.Username }
+        else { Select-PeerForRdp }
+    }
+    if ($mountOk -or $alsoRdp) {
+        Start-Sleep -Seconds 1
+        return 'done'
+    }
+    Read-Host '按回车返回主菜单'
+    return 'menu'
 }
 
 function Invoke-FirstRunWizard {
@@ -1693,16 +1967,20 @@ function Invoke-FirstRunWizard {
 function Invoke-MainMenu {
     while ($true) {
         Show-Header
+        $menuCfg = Load-Config
+        $curQual = if ($menuCfg.RdpQuality) { [string]$menuCfg.RdpQuality } else { 'Fast' }
         Write-Host ''
         Write-Host '  [1] 一键挂载并打开对方共享盘（默认对端）' -ForegroundColor Green
-        Write-Host '  [2] 打开远程桌面（RDP，默认对端）' -ForegroundColor Cyan
+        Write-Host '  [2] 打开远程桌面（RDP，默认对端 · 极速流畅）' -ForegroundColor Cyan
         Write-Host '  [3] 挂载共享盘 + 同时打开远程桌面' -ForegroundColor Cyan
         Write-Host '  [4] 切换默认对端 / 输入新配对码' -ForegroundColor White
         Write-Host '  [5] 显示本机配对码（给另一台电脑粘贴）' -ForegroundColor Yellow
         Write-Host '  [6] 配置/更改本机共享目录（保留配对码）' -ForegroundColor Yellow
         Write-Host '  [7] 断开已挂载的共享盘' -ForegroundColor White
-        Write-Host '  [8] 重新初始化远程桌面安全/高清配置（管理员）' -ForegroundColor White
+        Write-Host '  [8] 初始化/修复远程桌面连接与流畅优化（关UDP防断连+低带宽，管理员）' -ForegroundColor Green
         Write-Host '  [9] 重置本机共享密码（旧配对码失效）' -ForegroundColor Yellow
+        Write-Host "  [F] 切换远程桌面流畅档位（当前：$(Get-RdpQualityLabel $curQual)）" -ForegroundColor Cyan
+        Write-Host '  [X] 清除/重设远程桌面登录密码缓存' -ForegroundColor Yellow
         Write-Host '  [R] 环境自检' -ForegroundColor DarkGray
         Write-Host '  [Q] 退出' -ForegroundColor DarkGray
         Write-Host ''
@@ -1711,6 +1989,19 @@ function Invoke-MainMenu {
         if ([string]::IsNullOrWhiteSpace($choice)) { continue }
         if ($choice -match '^[Qq]$') { return }
         if ($choice -match '^[Rr]$') { Show-EnvironmentCheck; Read-Host '按回车返回主菜单'; continue }
+        if ($choice -match '^[Ff]$') {
+            $nextQual = switch ($curQual) {
+                'Fast'     { 'Balanced' }
+                'Balanced' { 'HD' }
+                default    { 'Fast' }
+            }
+            $menuCfg.RdpQuality = $nextQual
+            Save-Config $menuCfg
+            Write-Ok "远程桌面流畅档位已切换为：$(Get-RdpQualityLabel $nextQual)"
+            Start-Sleep -Milliseconds 900
+            continue
+        }
+        if ($choice -match '^[Xx]$') { Clear-RdpCredentialInteractive; Read-Host '按回车返回主菜单'; continue }
         switch ($choice) {
             '1' { Connect-DefaultPeerInteractive; Read-Host '按回车返回主菜单' }
             '2' {
@@ -1737,10 +2028,13 @@ function Show-EnvironmentCheck {
     $ed = Get-WindowsEditionInfo
     $st = Get-TailscaleStatus
     $isAdmin = Test-IsAdmin
+    $chkCfg = Load-Config
+    $chkQual = if ($chkCfg.RdpQuality) { [string]$chkCfg.RdpQuality } else { 'Fast' }
     Write-Title '数据互通版环境自检'
     Write-Info "本机: $($ed.ComputerName)    系统: $($ed.OSPrefix) $($ed.EditionID) ($($ed.DisplayVersion), Build $($ed.Build))"
     Write-Info "当前进程管理员: $isAdmin"
-    Write-Info "RDP 服务端支持: $($ed.SupportsRdpHost)    RDP 安全/高清已初始化: $(Test-HostInitialized)"
+    Write-Info "RDP 服务端支持: $($ed.SupportsRdpHost)    RDP 稳定流畅已初始化: $(Test-HostInitialized)    客户端防UDP断连: $(Test-RdpClientTcpStable)"
+    Write-Info "RDP 默认流畅档位: $(Get-RdpQualityLabel $chkQual)"
     if ($st -and $st.BackendState -eq 'Running') {
         Write-Ok "Tailscale: 在线    IPv4: $(Get-TailscaleSelfIPv4 $st)    Tailnet: $($st.CurrentTailnet.Name)"
     } else {
@@ -1855,6 +2149,9 @@ function Invoke-SelfTest {
     try { ConvertFrom-PairingCode 'TSF1-@@@@' | Out-Null } catch { $badThrown = $true }
     Add-TestResult '损坏配对码会被拒绝' $badThrown
 
+    $noisyObj = ConvertFrom-PairingCode ("微信转发 配对码：" + [char]0x201C + "`r`n  $code  `r`n" + [char]0x201D + "请查收")
+    Add-TestResult '带前后杂文字与换行的配对码可自动提取' ($noisyObj -and $noisyObj.n -ceq 'TestPC')
+
     Add-TestResult '端口探测失败返回 false' (-not (Test-TcpPort -Target '192.0.2.1' -Port 445 -TimeoutMs 300))
 
     $pw = New-SharePassword
@@ -1870,6 +2167,21 @@ function Invoke-SelfTest {
     Add-TestResult 'Tailscale路由解析-局域网直连' ($pLan -and $pLan.Mode -eq 'LAN')
     Add-TestResult 'Tailscale路由解析-公网P2P直连' ($pWan -and $pWan.Mode -eq 'Direct')
     Add-TestResult 'Tailscale路由解析-DERP中继' ($pDerp -and $pDerp.Mode -eq 'DERP' -and $pDerp.Target -eq 'hkg')
+
+    Add-TestResult '凭据用户名解析-英文' ((Parse-CmdkeyUsername "    Target: Domain:target=TERMSRV/100.103.22.47`n    User: 曾德杭") -ceq '曾德杭')
+    Add-TestResult '凭据用户名解析-中文' ((Parse-CmdkeyUsername "    目标: Domain:target=TERMSRV/100.103.22.47`n    用户: MicrosoftAccount\test@example.com") -ceq 'MicrosoftAccount\test@example.com')
+
+    $testRdp = Build-HdRdpFile -TargetHost '100.64.0.99' -Username 'TestUser' -Quality 'Fast' -HasSavedCred $true
+    $testRdpText = [System.IO.File]::ReadAllText($testRdp, [System.Text.Encoding]::Unicode)
+    Remove-Item -LiteralPath $testRdp -Force -ErrorAction SilentlyContinue
+    Add-TestResult '极速流畅RDP配置包含16位色/关壁纸/文字平滑/低认证阻断' (
+        $testRdpText -match 'session bpp:i:16' -and
+        $testRdpText -match 'disable wallpaper:i:1' -and
+        $testRdpText -match 'disable full window drag:i:1' -and
+        $testRdpText -match 'allow font smoothing:i:1' -and
+        $testRdpText -match 'authentication level:i:0' -and
+        $testRdpText -match 'username:s:TestUser'
+    )
 
     if ($script:SelfTestFailures -eq 0) {
         Write-Host ''

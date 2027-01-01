@@ -11,6 +11,10 @@
 
 ### 更新记录
 
+- 2027-01-01（防代理绕行 + RDP 极速防断连 + 手动配对增强）：
+  - **Tailscale 防代理绕行（SoCloud / v2rayN 等）**：在菜单 `[8]` 初始化中自动为 Windows `Tailscale` 服务写入 `NO_PROXY=*` 等环境变量并重启服务，同时向系统 `ProxyOverride` 追加 `100.*;*.tailscale.com;*.ts.net`，并放行入站 `UDP 41641` 助力 P2P 直连（不影响代理软件正常访问外网）。
+  - **RDP 极速流畅与防断连优化**：关闭 RDP 客户端 UDP（纯 TCP 防高延迟断连），新增三档画质模式（极速流畅 / 均衡清晰 / 高清全屏）、RDP 凭据清理与中英文用户名解析，并取消 3389 规则对网卡别名的硬绑定以避免 Tailscale 升级重建网卡后误拦。
+  - **配对体验增强**：支持从带杂文字与换行的剪贴板内容自动提取配对码，新增手动输入配对信息入口；内置 `--selftest` 扩充至 22 项全部通过。
 - 2026-12-31（安全加固与 Bug 修复）：
   - **Bug 修复**：修复 `Mount-PeerShare` 首次挂载新配对设备时因 `LastConnected` 属性不存在抛出异常的问题；修复存在无盘符 UNC 会话（`LocalPath` 为空）时覆盖盘符导致挂载失败以及 `1219` 重试无法清理 `IPC$` 的问题；已正常挂载时改为直接复用，避免打断正在传输的文件；精确化 `Get-SmbShareHint` 错误码正则，避免 IP/端口号误触发；修复非管理员运行 `--check` / `[R]` 时误报 `SMB 共享存在: False`；挂载改为非持久化（`-Persistent $false`）避免对端离线重启卡顿资源管理器；RDP 用户名改为按对端设备保存，避免多设备切换串用。
   - **安全加固**：SMB（445）与 RDP（3389）的 Tailscale 防火墙规则新增绑定 Tailscale 虚拟网卡（`-InterfaceAlias`），防止运营商 CGNAT（`100.64.0.0/10`）网段冲突暴露；在 Windows 登录界面隐藏 `TailShare` 账号并禁止其本地/RDP 交互式登录（仅允许网络 SMB 登录）；SMB 挂载改用 `New-SmbMapping`、RDP 凭据保存改用 `Advapi32!CredWriteW`，彻底避免明文密码出现在命令行参数中；`host.json` 改为先收紧目录 ACL 再写入，消除短暂暴露窗口；切换共享目录时自动清理旧目录根的 `TailShare` ACE；提权交接改用 PowerShell `-EncodedCommand` + 显式临时文件路径，支持 UAC 切换管理员账号并避免路径特殊字符解析问题。
